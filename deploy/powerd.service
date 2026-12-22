@@ -1,0 +1,42 @@
+[Unit]
+Description=LubanCat Remote Power Manager
+Documentation=file:/usr/local/share/doc/powerd/README.md
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/powerd/powerd.env
+
+[Service]
+Type=simple
+User=powerd
+Group=powerd
+SupplementaryGroups=gpio dialout
+EnvironmentFile=/etc/powerd/powerd.env
+Environment=HOME=/var/lib/powerd
+WorkingDirectory=/var/lib/powerd
+ExecStart=/usr/local/bin/powerd serve
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+KillSignal=SIGTERM
+KillMode=process
+
+StateDirectory=powerd
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/powerd
+
+[Install]
+WantedBy=multi-user.target

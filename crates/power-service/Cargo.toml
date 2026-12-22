@@ -1,0 +1,24 @@
+[package]
+name = "power-service"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+power-core = { path = "../power-core" }
+power-drivers = { path = "../power-drivers" }
+power-probes = { path = "../power-probes" }
+power-store = { path = "../power-store" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

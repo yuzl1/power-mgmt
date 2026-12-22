@@ -1,0 +1,84 @@
+#!/bin/sh
+
+NAME=powerd-upgrade
+DAEMON=/usr/local/sbin/powerd-upgrade
+ENVFILE=/etc/powerd/upgrade.env
+PIDFILE=/var/run/powerd-upgrade-daemon.pid
+LOGFILE=/var/log/powerd-upgrade.log
+
+is_running() {
+    [ -f "$PIDFILE" ] || return 1
+    pid=$(cat "$PIDFILE" 2>/dev/null)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+start() {
+    if [ ! -x "$DAEMON" ]; then
+        echo "$DAEMON is not installed"
+        return 1
+    fi
+    auto=false
+    if [ -r "$ENVFILE" ]; then
+        auto=$(sed -n 's/^POWERD_AUTO_UPDATE=//p' "$ENVFILE" | tail -n 1)
+    fi
+    if [ "$auto" != "true" ]; then
+        echo "$NAME is disabled in $ENVFILE"
+        return 0
+    fi
+    if is_running; then
+        echo "$NAME is already running (pid $(cat "$PIDFILE"))"
+        return 0
+    fi
+    : >>"$LOGFILE"
+    chmod 0600 "$LOGFILE"
+    printf "Starting %s: " "$NAME"
+    start-stop-daemon -S -q -b -m -p "$PIDFILE" -x /bin/sh \
+        -- -c "exec $DAEMON loop >>$LOGFILE 2>&1"
+    sleep 1
+    if is_running; then
+        echo "OK"
+        return 0
+    fi
+    echo "FAIL"
+    tail -n 20 "$LOGFILE" >&2
+    return 1
+}
+
+stop() {
+    printf "Stopping %s: " "$NAME"
+    if ! is_running; then
+        rm -f "$PIDFILE"
+        echo "not running"
+        return 0
+    fi
+    pid=$(cat "$PIDFILE")
+    start-stop-daemon -K -q -p "$PIDFILE" -s TERM
+    waited=0
+    while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 10 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    kill -0 "$pid" 2>/dev/null && start-stop-daemon -K -q -p "$PIDFILE" -s KILL
+    rm -f "$PIDFILE"
+    echo "OK"
+}
+
+case "$1" in
+    start) start ;;
+    stop) stop ;;
+    restart|reload) stop; start ;;
+    status)
+        if is_running; then
+            echo "$NAME is running (pid $(cat "$PIDFILE"))"
+        else
+            echo "$NAME is stopped"
+            exit 1
+        fi
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}" >&2
+        exit 1
+        ;;
+esac
+
+exit $?

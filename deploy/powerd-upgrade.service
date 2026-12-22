@@ -1,0 +1,16 @@
+[Unit]
+Description=Power Manager release self-update
+Documentation=file:/usr/local/share/doc/powerd/README.md
+After=network-online.target powerd.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/powerd-upgrade run
+User=root
+Group=root
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ReadWritePaths=/usr/local/bin /etc/powerd /var/log /var/run

@@ -1,0 +1,28 @@
+[package]
+name = "powerd-mock-node"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "powerd_mock_node"
+path = "src/lib.rs"
+
+[[bin]]
+name = "powerd-mock-node"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+hex.workspace = true
+hmac.workspace = true
+power-core = { path = "../../crates/power-core" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower.workspace = true

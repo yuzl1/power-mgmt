@@ -1,0 +1,201 @@
+#!/bin/sh
+
+NAME=powerd
+DAEMON=/usr/local/bin/powerd
+PIDFILE=/var/run/powerd.pid
+ENVFILE=/etc/powerd/powerd.env
+LOGFILE=/var/log/powerd.log
+ADMIN_CREDENTIAL_FILE=/root/powerd-admin-password.txt
+
+is_running() {
+    [ -f "$PIDFILE" ] || return 1
+    pid=$(cat "$PIDFILE" 2>/dev/null)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+load_env() {
+    if [ ! -r "$ENVFILE" ]; then
+        echo "$ENVFILE is not readable" >&2
+        return 1
+    fi
+    set -a
+    . "$ENVFILE"
+    set +a
+}
+
+generate_password() {
+    dd if=/dev/urandom bs=24 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'
+}
+
+ensure_user() {
+    if ! grep -q '^powerd:' /etc/group 2>/dev/null; then
+        if command -v addgroup >/dev/null 2>&1; then
+            addgroup -S powerd >/dev/null 2>&1 || true
+        elif command -v groupadd >/dev/null 2>&1; then
+            groupadd --system powerd >/dev/null 2>&1 || true
+        fi
+    fi
+    if ! id powerd >/dev/null 2>&1; then
+        if command -v adduser >/dev/null 2>&1; then
+            adduser -S -D -H -h /var/lib/powerd -s /bin/false -G powerd powerd >/dev/null 2>&1 || true
+        elif command -v useradd >/dev/null 2>&1; then
+            useradd --system --home-dir /var/lib/powerd --no-create-home \
+                --shell /bin/false --gid powerd powerd >/dev/null 2>&1 || true
+        fi
+    fi
+    id powerd >/dev/null 2>&1
+}
+
+ensure_config() {
+    ensure_user || {
+        echo "unable to create or find the powerd service user" >&2
+        return 1
+    }
+    install -d -m 0750 /etc/powerd
+    install -d -m 0700 -o powerd -g powerd /var/lib/powerd
+    if [ ! -f "$ENVFILE" ]; then
+        password=$(generate_password)
+        [ "${#password}" -ge 32 ] || {
+            echo "failed to generate an administrator password" >&2
+            return 1
+        }
+        old_umask=$(umask)
+        umask 077
+        cat >"$ENVFILE" <<EOF
+POWERD_BIND=0.0.0.0:18080
+POWERD_DB=/var/lib/powerd/powerd.db
+POWERD_MASTER_KEY_FILE=/var/lib/powerd/master.key
+POWERD_JWT_KEY_FILE=/var/lib/powerd/jwt.key
+POWERD_COOKIE_SECURE=false
+POWERD_ACCESS_TTL_SECS=900
+POWERD_REFRESH_TTL_SECS=2592000
+POWERD_LOG_FORMAT=json
+RUST_LOG=powerd=info,tower_http=info,power_service=info
+POWERD_ADMIN_USERNAME=admin
+POWERD_ADMIN_PASSWORD=$password
+EOF
+        cat >"$ADMIN_CREDENTIAL_FILE" <<EOF
+Power Management initial administrator credentials
+username=admin
+password=$password
+
+Change the password in the Web UI after first login, then delete this file.
+This file is readable only by root.
+EOF
+        chmod 0600 "$ENVFILE" "$ADMIN_CREDENTIAL_FILE"
+        chown root:root "$ENVFILE" "$ADMIN_CREDENTIAL_FILE"
+        umask "$old_umask"
+        echo "initial administrator password written to $ADMIN_CREDENTIAL_FILE"
+    fi
+    chmod 0600 "$ENVFILE"
+    chown root:root "$ENVFILE"
+}
+
+strip_bootstrap_credentials() {
+    [ -f "$ENVFILE" ] || return 0
+    if grep -q '^POWERD_ADMIN_PASSWORD=' "$ENVFILE" 2>/dev/null; then
+        tmp="${ENVFILE}.tmp.$$"
+        if grep -v '^POWERD_ADMIN_PASSWORD=' "$ENVFILE" |
+            grep -v '^POWERD_ADMIN_USERNAME=' >"$tmp"; then
+            chmod 0600 "$tmp"
+            chown root:root "$tmp"
+            mv "$tmp" "$ENVFILE"
+        else
+            rm -f "$tmp"
+        fi
+    fi
+}
+
+configure_ping_group() {
+    gid=$(id -g powerd 2>/dev/null) || return 0
+    [ -n "$gid" ] || return 0
+    range=$(cat /proc/sys/net/ipv4/ping_group_range 2>/dev/null) || return 0
+    set -- $range
+    low=${1:-$gid}
+    high=${2:-$gid}
+    case "$low" in ''|*[!0-9]*) return 0 ;; esac
+    case "$high" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$gid" -lt "$low" ] && low=$gid
+    [ "$gid" -gt "$high" ] && high=$gid
+    printf '%s %s\n' "$low" "$high" > /proc/sys/net/ipv4/ping_group_range 2>/dev/null || true
+}
+
+start() {
+    ensure_config || return 1
+    load_env || return 1
+    if is_running; then
+        echo "$NAME is already running (pid $(cat "$PIDFILE"))"
+        return 0
+    fi
+    configure_ping_group
+    rm -f "$PIDFILE"
+    : >> "$LOGFILE"
+    chown powerd:powerd "$LOGFILE"
+    chmod 0640 "$LOGFILE"
+    printf "Starting %s: " "$NAME"
+    start-stop-daemon -S -q -b -m -p "$PIDFILE" -c powerd:powerd \
+        -x /bin/sh -- -c "cd /var/lib/powerd && exec $DAEMON serve >>$LOGFILE 2>&1"
+    sleep 1
+    if is_running; then
+        # A live process has already completed bootstrap_admin, so the password
+        # no longer needs to remain in the environment file.
+        strip_bootstrap_credentials
+        echo "OK"
+        return 0
+    fi
+    echo "FAIL"
+    tail -n 40 "$LOGFILE" >&2
+    return 1
+}
+
+stop() {
+    printf "Stopping %s: " "$NAME"
+    if ! is_running; then
+        rm -f "$PIDFILE"
+        echo "not running"
+        return 0
+    fi
+    pid=$(cat "$PIDFILE")
+    start-stop-daemon -K -q -p "$PIDFILE" -s TERM
+    waited=0
+    while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 20 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        start-stop-daemon -K -q -p "$PIDFILE" -s KILL
+    fi
+    rm -f "$PIDFILE"
+    echo "OK"
+}
+
+status() {
+    if is_running; then
+        echo "$NAME is running (pid $(cat "$PIDFILE"))"
+        return 0
+    fi
+    echo "$NAME is stopped"
+    return 1
+}
+
+case "$1" in
+    start)
+        start
+        ;;
+    stop)
+        stop
+        ;;
+    restart|reload)
+        stop
+        start
+        ;;
+    status)
+        status
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}" >&2
+        exit 1
+        ;;
+esac
+
+exit $?

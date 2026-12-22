@@ -1,0 +1,5 @@
+# Grant the powerd service access without running it as root.
+SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="gpio", MODE="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyUSB*", GROUP="dialout", MODE="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyACM*", GROUP="dialout", MODE="0660"
+SUBSYSTEM=="hidraw", KERNEL=="hidraw*", GROUP="dialout", MODE="0660"

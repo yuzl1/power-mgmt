@@ -1,0 +1,214 @@
+name: Release and SD image
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  armv7:
+    name: Build ARMv7 powerd
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-musleabihf
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: ./scripts/build-armv7.sh
+      - name: Prepare release assets
+        run: |
+          mkdir -p release
+          cp dist/powerd-*-armv7-musleabihf release/powerd-armv7-musleabihf
+          chmod 0755 release/powerd-armv7-musleabihf
+          (cd release && sha256sum powerd-armv7-musleabihf > powerd-armv7-musleabihf.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: powerd-armv7
+          path: release/
+          retention-days: 30
+
+  firmware:
+    name: Build ESP32-C3 firmware
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install PlatformIO and esptool
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install platformio==6.2.0 esptool==5.7.0
+      - name: Build
+        run: |
+          cd firmware/esp32c3
+          ./build.sh
+          python scripts/manifest.py verify dist
+      - name: Package
+        run: |
+          mkdir -p release
+          cp firmware/esp32c3/dist/*.bin firmware/esp32c3/dist/manifest.json release/
+          (cd release && sha256sum *.bin manifest.json > SHA256SUMS)
+          (cd firmware/esp32c3/dist && zip -j -6 ../../../release/powernode-firmware.zip *.bin manifest.json)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: esp32c3-firmware
+          path: release/
+          retention-days: 30
+
+  sd-image:
+    name: LubanCat RV1106 SD image
+    needs: [armv7, github-release]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: powerd-armv7
+          path: powerd-release
+      - name: Check out RV1106 Linux SDK
+        uses: actions/checkout@v4
+        with:
+          repository: yuzl1/RV06_03_Linux_SDK
+          ref: main
+          path: sdk
+      - name: Install powerd into Buildroot overlay
+        run: |
+          set -euo pipefail
+          OVERLAY=sdk/sysdrv/tools/board/buildroot/overlay
+          install -d "$OVERLAY/usr/local/bin" "$OVERLAY/usr/local/sbin"
+          install -d "$OVERLAY/etc/init.d" "$OVERLAY/etc/powerd"
+          install -d "$OVERLAY/etc/udev/rules.d" "$OVERLAY/usr/local/share/doc/powerd"
+          install -m 0755 powerd-release/powerd-armv7-musleabihf "$OVERLAY/usr/local/bin/powerd"
+          install -m 0755 deploy/powerd.init "$OVERLAY/etc/init.d/S99powerd"
+          install -m 0755 deploy/upgrade-rv1106.sh "$OVERLAY/usr/local/sbin/powerd-upgrade"
+          install -m 0755 deploy/powerd-upgrade.init "$OVERLAY/etc/init.d/S99powerd-upgrade"
+          install -m 0644 deploy/99-powerd-buildroot.rules "$OVERLAY/etc/udev/rules.d/99-powerd-buildroot.rules"
+          install -m 0600 deploy/upgrade-rv1106.env.example "$OVERLAY/etc/powerd/upgrade.env"
+          install -m 0644 deploy/powerd.env.example "$OVERLAY/usr/local/share/doc/powerd/powerd.env.example"
+          install -m 0644 deploy/upgrade-rv1106.env.example "$OVERLAY/usr/local/share/doc/powerd/upgrade.env.example"
+          install -m 0644 README.md "$OVERLAY/usr/local/share/doc/powerd/README.md"
+          find "$OVERLAY/usr/local" "$OVERLAY/etc/init.d" -maxdepth 2 -type f -ls
+      - name: Prepare Buildroot
+        run: |
+          set -euo pipefail
+          rm -rf sdk/sysdrv/source/buildroot/dl
+          mkdir -p sdk/sysdrv/source/buildroot/dl
+          chmod +x sdk/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf/bin/*
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential bc bison flex libssl-dev libncurses-dev \
+            u-boot-tools device-tree-compiler python3 cpio rsync unzip wget file \
+            swig python3-dev libpython3-dev gperf cmake meson \
+            autoconf automake libtool gettext texinfo help2man
+      - name: Build SD card image
+        working-directory: sdk
+        run: |
+          set -euo pipefail
+          ln -sf project/cfg/BoardConfig_IPC/BoardConfig-SD_CARD-NONE-RV1106_LubanCat-RV06.mk .BoardConfig.mk
+          chmod +x build.sh
+          export RK_BUILD_VERSION_TYPE=RELEASE
+          ./build.sh 2>&1 | tee build.log
+      - name: Package image
+        working-directory: sdk
+        run: |
+          set -euo pipefail
+          mkdir -p ../release
+          ls -lh output/image
+          (cd output/image && zip -j -6 ../../../release/lubancat-rv06-power-mgmt-sd.zip *.img)
+          (cd ../release && sha256sum lubancat-rv06-power-mgmt-sd.zip > lubancat-rv06-power-mgmt-sd.zip.sha256)
+          cp build.log ../release/rv1106-build.log
+      - name: Attach SD image to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload "${GITHUB_REF_NAME}" \
+            release/lubancat-rv06-power-mgmt-sd.zip \
+            release/lubancat-rv06-power-mgmt-sd.zip.sha256 \
+            --clobber
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rv1106-build-log
+          path: sdk/build.log
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rv1106-sd-image
+          path: release/
+          retention-days: 30
+
+  github-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [armv7, firmware]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: powerd-armv7
+          path: assets/powerd
+      - uses: actions/download-artifact@v4
+        with:
+          name: esp32c3-firmware
+          path: assets/firmware
+      - name: Assemble release bundle
+        run: |
+          set -euo pipefail
+          mkdir -p bundle
+          cp assets/powerd/* bundle/
+          cp assets/firmware/* bundle/
+          version="$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)"
+          printf '%s\n' "$version" > bundle/VERSION
+          (cd bundle && sha256sum * > SHA256SUMS)
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: "Power Manager ${{ github.ref_name }}"
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          body: |
+            ## 产物
+
+            - `powerd-armv7-musleabihf`：内嵌 Vue Web UI 的 RV1106/ARMv7 服务端二进制，附 SHA-256。
+            - `powernode-c3-4mb-<version>.bin`：ESP32-C3 4MB 首次刷写合并镜像（偏移 `0x0`）。
+            - `powernode.bin`：ESP32-C3 OTA / 应用镜像（偏移 `0x10000`），保留 NVS。
+            - `manifest.json`、`partitions.bin`、`bootloader.bin`、`boot_app0.bin`：校验与分项刷写产物。
+            - `lubancat-rv06-power-mgmt-sd.zip`：由独立的 `LubanCat RV1106 SD image` job 构建，完成后自动追加到本 Release；基于 `yuzl1/RV06_03_Linux_SDK`，内置 `powerd`、Vue、启动脚本、自动升级与 ESP32 管理能力。
+
+            ## ESP32-C3 首次刷写
+
+            ```bash
+            python3 -m esptool --chip esp32c3 --port /dev/ttyACM0 --baud 460800 \
+              write-flash --flash-mode dio --flash-freq 80m --flash-size 4MB \
+              0x0 powernode-c3-4mb-<version>.bin
+            ```
+
+            ## RV1106 部署
+
+            解压 SD 镜像包，用瑞芯微工具刷写 `update.img`。首次启动自动生成 `/etc/powerd/powerd.env`，初始管理员凭据仅 root 可读，位于 `/root/powerd-admin-password.txt`。管理页面默认端口 `18080`。
+          files: |
+            bundle/*

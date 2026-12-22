@@ -1,0 +1,25 @@
+# Include from the nginx http {} context (for example /etc/nginx/conf.d/).
+map $http_upgrade $powerd_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name powerd.example.internal;
+
+    ssl_certificate     /etc/nginx/tls/powerd-fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/powerd-privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $powerd_connection_upgrade;
+        proxy_read_timeout 3600s;
+    }
+}

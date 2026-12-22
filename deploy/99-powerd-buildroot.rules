@@ -1,0 +1,6 @@
+# Buildroot's BusyBox start-stop-daemon can set only the primary group.
+# Grant the service user's primary group access to the supported devices.
+SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="powerd", MODE="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyUSB*", GROUP="powerd", MODE="0660"
+SUBSYSTEM=="tty", KERNEL=="ttyACM*", GROUP="powerd", MODE="0660"
+SUBSYSTEM=="hidraw", KERNEL=="hidraw*", GROUP="powerd", MODE="0660"

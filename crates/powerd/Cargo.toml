@@ -1,0 +1,29 @@
+[package]
+name = "powerd"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+embed-web = ["power-api/embed-web"]
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+hex.workspace = true
+power-api = { path = "../power-api" }
+power-core = { path = "../power-core" }
+power-drivers = { path = "../power-drivers" }
+power-probes = { path = "../power-probes" }
+power-service = { path = "../power-service" }
+power-store = { path = "../power-store" }
+rand.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
