@@ -146,6 +146,15 @@ Buildroot 环境使用 `/etc/init.d/powerd`（并链接为 `/etc/init.d/S99power
 4. 如果现有 rv1106/OpenWrt 路由器提供 DHCP lease 文件或标准服务，可把它挂载为 `/var/lib/misc/dnsmasq.leases` 或配置 Kea lease 路径供服务端读取。厂商路由器 API、SSH 抓取 ARP 或 SNMP 只适合作为后续可选适配器，不应成为主链路。
 5. 对没有心跳/租约的设备，可用设备编辑中的 WOL MAC 关联或手动选择 peer；拓扑页会同时保留候选来源和置信度，避免把猜测当成事实。
 
+需要显式指定租约文件或静态映射时，在 `/etc/powerd/powerd.env` 中设置（示例见 [`deploy/powerd.env.example`](deploy/powerd.env.example)）：
+
+```dotenv
+# dnsmasq 与 Kea CSV 路径可用冒号分隔；默认会检查常见路径
+POWERD_DHCP_LEASES=/var/lib/misc/dnsmasq.leases:/var/lib/kea/kea-leases4.csv
+# MAC=IP,主机名；多条用分号分隔
+POWERD_STATIC_PEERS=aa:bb:cc:dd:ee:ff=10.0.0.10,office-pc;11:22:33:44:55:66=10.0.0.11
+```
+
 服务端读取的是本机实际网络命名空间；如果电脑和 RV1106 在不同 VLAN/网段，路由器上的 ARP/租约不会出现在板端，此时应优先使用 DHCP 静态租约配合静态映射，或在后续接入路由器适配器。
 
 ## ESP32-C3 固件
