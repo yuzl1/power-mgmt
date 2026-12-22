@@ -10,6 +10,7 @@ import type {
   TopologyResponse,
   TopologyServerPort,
 } from '@/api/types'
+import TopologyFlow from '@/components/TopologyFlow.vue'
 import { useRealtimeStore } from '@/stores/realtime'
 import { formatTime, prettyJson } from '@/utils/format'
 
@@ -230,6 +231,10 @@ onUnmounted(() => {
         </div>
       </div>
 
+      <section class="pd-card pd-card-pad" style="margin-top: 16px">
+        <TopologyFlow :topology="topology" />
+      </section>
+
       <section class="pd-card pd-card-pad stack" style="margin-top: 16px">
         <div class="row-between">
           <div>
@@ -244,38 +249,39 @@ onUnmounted(() => {
             <n-tag :bordered="false">未监听 {{ serverPortGroups.unoccupied.length }}</n-tag>
           </div>
         </div>
-        <div class="table-wrap">
-          <table class="pd-table">
-            <thead>
-              <tr>
-                <th>状态</th>
-                <th>端口</th>
-                <th>协议</th>
-                <th>监听地址</th>
-                <th>PID</th>
-                <th>进程</th>
-                <th>服务识别</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="port in topology.server.ports" :key="`${port.transport}-${port.address}-${port.port}`">
-                <td>
-                  <n-tag size="small" :type="portStateType(port)" :bordered="false">
-                    {{ portStateLabel(port) }}
-                  </n-tag>
-                </td>
-                <td><strong class="mono">{{ port.port }}</strong></td>
-                <td class="mono">{{ port.transport.toUpperCase() }}</td>
-                <td class="mono">{{ port.address }}</td>
-                <td class="mono">{{ port.pid ?? '—' }}</td>
-                <td>{{ port.process ?? '—' }}</td>
-                <td>
-                  {{ port.service }}
-                  <n-tag v-if="port.managed" size="tiny" type="success" :bordered="false">受管</n-tag>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+        <div class="port-card-grid">
+          <article
+            v-for="port in topology.server.ports"
+            :key="`${port.transport}-${port.address}-${port.port}`"
+            class="port-card"
+            :class="{ managed: port.managed, inferred: port.inferred, free: !port.occupied }"
+          >
+            <div class="row-between">
+              <n-tag size="small" :type="portStateType(port)" :bordered="false">
+                {{ portStateLabel(port) }}
+              </n-tag>
+              <strong class="port-number mono">{{ port.port }}</strong>
+            </div>
+            <div class="port-service">
+              <strong>{{ port.service }}</strong>
+              <span class="muted small-text">{{ port.transport.toUpperCase() }}</span>
+              <n-tag v-if="port.managed" size="tiny" type="success" :bordered="false">受管</n-tag>
+            </div>
+            <div class="port-meta">
+              <div>
+                <span>监听地址</span>
+                <strong class="mono">{{ port.address }}</strong>
+              </div>
+              <div>
+                <span>PID</span>
+                <strong class="mono">{{ port.pid ?? '—' }}</strong>
+              </div>
+              <div>
+                <span>进程</span>
+                <strong>{{ port.process ?? '—' }}</strong>
+              </div>
+            </div>
+          </article>
         </div>
       </section>
 
@@ -465,25 +471,19 @@ onUnmounted(() => {
             </div>
           </div>
         </div>
-        <div v-if="topology.server.unmapped_local_gpios.length" class="table-wrap">
-          <table class="pd-table">
-            <thead>
-              <tr>
-                <th>未识别模板的本地 GPIO</th>
-                <th>设备</th>
-                <th>动作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="(item, index) in topology.server.unmapped_local_gpios" :key="index">
-                <td class="mono">
-                  {{ item.gpiochip ?? '?' }} line {{ item.line ?? '?' }}
-                </td>
-                <td>{{ item.device_name ?? '—' }}</td>
-                <td>{{ item.action ?? '—' }}</td>
-              </tr>
-            </tbody>
-          </table>
+        <div v-if="topology.server.unmapped_local_gpios.length" class="stack gap-sm">
+          <div class="sub-label">未识别模板的本地 GPIO</div>
+          <div class="unmapped-grid">
+            <article
+              v-for="(item, index) in topology.server.unmapped_local_gpios"
+              :key="index"
+              class="unmapped-card"
+            >
+              <strong class="mono">{{ item.gpiochip ?? '?' }} line {{ item.line ?? '?' }}</strong>
+              <span>{{ item.device_name ?? '未关联设备' }}</span>
+              <span class="muted small-text">{{ item.action ?? '—' }}</span>
+            </article>
+          </div>
         </div>
       </section>
 
@@ -587,42 +587,31 @@ onUnmounted(() => {
         <div v-if="topology.peers.length === 0" class="muted small-text">
           暂无邻居记录。请检查 DHCP 租约路径、ARP 缓存或配置 <code>POWERD_STATIC_PEERS</code>。
         </div>
-        <div v-else class="table-wrap">
-          <table class="pd-table">
-            <thead>
-              <tr>
-                <th>MAC</th>
-                <th>解析 IP</th>
-                <th>主机名</th>
-                <th>最佳来源</th>
-                <th>置信度</th>
-                <th>最后时间</th>
-                <th>状态</th>
-                <th>候选来源</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="peer in topology.peers" :key="peer.mac">
-                <td class="mono">{{ peer.mac }}</td>
-                <td class="mono"><strong>{{ peer.ip || '—' }}</strong></td>
-                <td>{{ peer.hostname || '—' }}</td>
-                <td>{{ sourceLabel(peer.source) }}</td>
-                <td>{{ peer.confidence }}</td>
-                <td>{{ formatTime(peer.last_seen) }}</td>
-                <td>
-                  <n-tag size="small" :type="peer.stale ? 'warning' : 'success'" :bordered="false">
-                    {{ peer.stale ? 'stale' : '有效' }}
-                  </n-tag>
-                </td>
-                <td class="small-text">
-                  <div v-for="(candidate, index) in peer.candidates" :key="index">
-                    {{ sourceLabel(candidate.source) }} {{ candidate.ip || candidate.hostname || '—' }}
-                    ({{ candidate.confidence }})
-                  </div>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+        <div v-else class="peer-grid">
+          <article v-for="peer in topology.peers" :key="peer.mac" class="peer-card">
+            <div class="row-between">
+              <div>
+                <div class="peer-ip mono">{{ peer.ip || '未解析 IP' }}</div>
+                <div class="muted small-text mono">{{ peer.mac }}</div>
+              </div>
+              <n-tag size="small" :type="peer.stale ? 'warning' : 'success'" :bordered="false">
+                {{ peer.stale ? 'stale' : '有效' }}
+              </n-tag>
+            </div>
+            <div class="peer-meta">
+              <div><span>主机名</span><strong>{{ peer.hostname || '—' }}</strong></div>
+              <div><span>最佳来源</span><strong>{{ sourceLabel(peer.source) }}</strong></div>
+              <div><span>置信度</span><strong>{{ peer.confidence }}</strong></div>
+              <div><span>最后时间</span><strong>{{ formatTime(peer.last_seen) }}</strong></div>
+            </div>
+            <div v-if="peer.candidates.length" class="peer-candidates">
+              <span>候选来源</span>
+              <div v-for="(candidate, index) in peer.candidates" :key="index">
+                {{ sourceLabel(candidate.source) }} · {{ candidate.ip || candidate.hostname || '—' }}
+                <b>{{ candidate.confidence }}</b>
+              </div>
+            </div>
+          </article>
         </div>
         <details>
           <summary class="muted small-text" style="cursor: pointer">查看原始拓扑 JSON</summary>
@@ -636,6 +625,112 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.port-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(245px, 1fr));
+  gap: 12px;
+}
+.port-card,
+.peer-card {
+  padding: 13px 14px;
+  border: 1px solid var(--pd-border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--pd-panel-solid) 72%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.port-card.managed {
+  border-color: rgba(16, 185, 129, 0.35);
+  box-shadow: inset 3px 0 0 #10b981;
+}
+.port-card.inferred {
+  border-style: dashed;
+}
+.port-card.free {
+  opacity: 0.78;
+}
+.port-number {
+  color: var(--pd-accent);
+  font-size: 20px;
+  line-height: 1;
+}
+.port-service {
+  min-height: 24px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.port-meta,
+.peer-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+.port-meta > div,
+.peer-meta > div {
+  min-width: 0;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--pd-bg) 55%, transparent);
+}
+.port-meta span,
+.port-meta strong,
+.peer-meta span,
+.peer-meta strong {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.port-meta span,
+.peer-meta span {
+  margin-bottom: 2px;
+  color: var(--pd-muted);
+  font-size: 9px;
+  font-weight: 700;
+}
+.port-meta strong,
+.peer-meta strong {
+  font-size: 11px;
+}
+.unmapped-grid,
+.peer-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(255px, 1fr));
+  gap: 11px;
+}
+.unmapped-card {
+  padding: 11px 12px;
+  border: 1px dashed var(--pd-border);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  background: color-mix(in srgb, var(--pd-bg) 45%, transparent);
+}
+.peer-ip {
+  color: var(--pd-accent);
+  font-size: 17px;
+  font-weight: 800;
+}
+.peer-candidates {
+  padding-top: 9px;
+  border-top: 1px solid var(--pd-border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: var(--pd-muted);
+  font-size: 11px;
+}
+.peer-candidates > span {
+  color: var(--pd-text);
+  font-weight: 700;
+}
+.peer-candidates b {
+  margin-left: 4px;
+  color: var(--pd-accent);
+}
 .interface-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));

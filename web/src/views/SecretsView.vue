@@ -197,41 +197,34 @@ onMounted(() => {
         <div v-else-if="filtered.length === 0" class="empty-state">
           {{ secrets.length ? '没有符合搜索条件的机密。' : '尚未保存任何机密。' }}
         </div>
-        <div v-else class="table-wrap">
-          <table class="pd-table">
-            <thead>
-              <tr>
-                <th>名称</th>
-                <th>类型</th>
-                <th>指纹提示</th>
-                <th>更新时间</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="secret in filtered" :key="secret.id">
-                <td>
+        <div v-else class="secret-card-grid">
+          <article v-for="secret in filtered" :key="secret.id" class="secret-card">
+            <div class="row-between">
+              <div class="row">
+                <span class="secret-icon">KEY</span>
+                <div>
                   <strong>{{ secret.name }}</strong>
                   <div class="muted small-text mono">{{ secret.id }}</div>
-                </td>
-                <td>
-                  <n-tag size="small" :type="kindTagType(secret.kind)" :bordered="false">
-                    {{ kindLabel(secret.kind) }}
-                  </n-tag>
-                </td>
-                <td class="mono">{{ secret.hint || '—' }}</td>
-                <td>{{ formatDateTime(secret.updated_at) }}</td>
-                <td>
-                  <div class="row">
-                    <n-button size="small" secondary @click="openEdit(secret)">更新值</n-button>
-                    <n-button size="small" secondary type="error" @click="deleteSecret(secret)">
-                      删除
-                    </n-button>
-                  </div>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+                </div>
+              </div>
+              <n-tag size="small" :type="kindTagType(secret.kind)" :bordered="false">
+                {{ kindLabel(secret.kind) }}
+              </n-tag>
+            </div>
+            <div class="secret-hint">
+              <span>不可逆指纹提示</span>
+              <code class="mono">{{ secret.hint || '—' }}</code>
+            </div>
+            <div class="secret-card-footer">
+              <span class="muted small-text">更新于 {{ formatDateTime(secret.updated_at) }}</span>
+              <div class="row">
+                <n-button size="small" secondary @click="openEdit(secret)">更新值</n-button>
+                <n-button size="small" secondary type="error" @click="deleteSecret(secret)">
+                  删除
+                </n-button>
+              </div>
+            </div>
+          </article>
         </div>
       </div>
     </section>
@@ -289,3 +282,64 @@ onMounted(() => {
     </n-modal>
   </div>
 </template>
+
+<style scoped>
+.secret-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+  gap: 13px;
+}
+.secret-card {
+  padding: 15px;
+  border: 1px solid var(--pd-border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--pd-panel-solid) 74%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.secret-icon {
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  color: var(--pd-accent);
+  background: var(--pd-accent-soft);
+  font-size: 8px;
+  font-weight: 850;
+  letter-spacing: 0.04em;
+}
+.secret-hint {
+  padding: 10px 11px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--pd-bg) 55%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.secret-hint span {
+  color: var(--pd-muted);
+  font-size: 9px;
+  font-weight: 750;
+}
+.secret-hint code {
+  overflow-wrap: anywhere;
+}
+.secret-card-footer {
+  margin-top: auto;
+  padding-top: 11px;
+  border-top: 1px solid var(--pd-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+@media (max-width: 560px) {
+  .secret-card-grid {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

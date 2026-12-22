@@ -242,61 +242,68 @@ onMounted(() => {
         <n-skeleton text :repeat="8" />
       </div>
       <div v-else-if="users.length === 0" class="empty-state">暂无用户。</div>
-      <div v-else class="table-wrap">
-        <table class="pd-table">
-          <thead>
-            <tr>
-              <th>用户名</th>
-              <th>角色</th>
-              <th>状态</th>
-              <th>最后登录</th>
-              <th>创建时间</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="user in users" :key="user.id">
-              <td>
-                <strong>{{ user.username }}</strong>
-                <n-tag v-if="user.id === auth.user?.id" size="tiny" :bordered="false">
-                  当前用户
-                </n-tag>
-              </td>
-              <td>
-                <n-tag size="small" :type="roleTagType(user.role)" :bordered="false">
-                  {{ roleLabel(user.role) }}
-                </n-tag>
-              </td>
-              <td>
+      <div v-else class="user-card-grid">
+        <article
+          v-for="user in users"
+          :key="user.id"
+          class="user-card"
+          :class="{ disabled: user.disabled }"
+        >
+          <div class="row-between">
+            <div class="row">
+              <span class="user-avatar">{{ user.username.slice(0, 1).toUpperCase() }}</span>
+              <div>
                 <div class="row">
-                  <n-switch
-                    :value="!user.disabled"
-                    :disabled="user.id === auth.user?.id"
-                    @update:value="(enabled: boolean) => toggleDisabled(user, !enabled)"
-                  />
-                  <span class="muted small-text">{{ user.disabled ? '已禁用' : '已启用' }}</span>
+                  <strong>{{ user.username }}</strong>
+                  <n-tag v-if="user.id === auth.user?.id" size="tiny" :bordered="false">
+                    当前用户
+                  </n-tag>
                 </div>
-              </td>
-              <td>{{ formatDateTime(user.last_login_at) }}</td>
-              <td>{{ formatDateTime(user.created_at) }}</td>
-              <td>
-                <div class="row">
-                  <n-button size="small" secondary @click="openEdit(user)">编辑</n-button>
-                  <n-button size="small" secondary @click="openPasswordReset(user)">重置密码</n-button>
-                  <n-button
-                    size="small"
-                    secondary
-                    type="error"
-                    :disabled="user.id === auth.user?.id"
-                    @click="deleteUser(user)"
-                  >
-                    删除
-                  </n-button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+                <div class="muted small-text mono">{{ user.id }}</div>
+              </div>
+            </div>
+            <n-tag size="small" :type="roleTagType(user.role)" :bordered="false">
+              {{ roleLabel(user.role) }}
+            </n-tag>
+          </div>
+
+          <div class="user-meta-grid">
+            <div>
+              <span>最后登录</span>
+              <strong>{{ formatDateTime(user.last_login_at) }}</strong>
+            </div>
+            <div>
+              <span>创建时间</span>
+              <strong>{{ formatDateTime(user.created_at) }}</strong>
+            </div>
+          </div>
+
+          <div class="user-card-footer">
+            <label class="row small-text">
+              <n-switch
+                :value="!user.disabled"
+                :disabled="user.id === auth.user?.id"
+                @update:value="(enabled: boolean) => toggleDisabled(user, !enabled)"
+              />
+              <span :class="user.disabled ? 'muted' : 'enabled-text'">
+                {{ user.disabled ? '已禁用' : '已启用' }}
+              </span>
+            </label>
+            <div class="row">
+              <n-button size="small" secondary @click="openEdit(user)">编辑</n-button>
+              <n-button size="small" secondary @click="openPasswordReset(user)">重置密码</n-button>
+              <n-button
+                size="small"
+                secondary
+                type="error"
+                :disabled="user.id === auth.user?.id"
+                @click="deleteUser(user)"
+              >
+                删除
+              </n-button>
+            </div>
+          </div>
+        </article>
       </div>
       <div class="muted small-text">当前有效管理员：{{ activeAdminCount }} 人</div>
     </section>
@@ -405,3 +412,76 @@ onMounted(() => {
     </n-modal>
   </div>
 </template>
+
+<style scoped>
+.user-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
+  gap: 13px;
+}
+.user-card {
+  padding: 15px;
+  border: 1px solid var(--pd-border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--pd-panel-solid) 74%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.user-card.disabled {
+  opacity: 0.72;
+}
+.user-avatar {
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  color: var(--pd-accent);
+  background: var(--pd-accent-soft);
+  font-weight: 800;
+}
+.user-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.user-meta-grid > div {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--pd-bg) 52%, transparent);
+}
+.user-meta-grid span,
+.user-meta-grid strong {
+  display: block;
+}
+.user-meta-grid span {
+  margin-bottom: 2px;
+  color: var(--pd-muted);
+  font-size: 9px;
+  font-weight: 750;
+}
+.user-meta-grid strong {
+  font-size: 11px;
+}
+.user-card-footer {
+  margin-top: auto;
+  padding-top: 11px;
+  border-top: 1px solid var(--pd-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.enabled-text {
+  color: #10b981;
+}
+@media (max-width: 560px) {
+  .user-card-grid,
+  .user-meta-grid {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

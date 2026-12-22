@@ -333,83 +333,90 @@ onMounted(() => {
       <div v-else-if="filteredDevices.length === 0" class="empty-state">
         {{ devices.length ? '没有符合筛选条件的设备。' : '尚未添加设备。点击右上角“新增设备”开始。' }}
       </div>
-      <div v-else class="table-wrap">
-        <table class="pd-table">
-          <thead>
-            <tr>
-              <th>设备</th>
-              <th>实时状态</th>
-              <th>执行方式</th>
-              <th>快捷动作</th>
-              <th>最后检测</th>
-              <th>启用</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="device in filteredDevices" :key="device.id">
-              <td>
-                <button class="name-link" type="button" @click="router.push(`/devices/${device.id}`)">
-                  {{ device.name }}
-                </button>
-                <div class="muted small-text">{{ FORM_FACTOR_LABELS[device.form_factor] ?? device.form_factor }}</div>
-                <div v-if="device.tags.length" class="tag-list" style="margin-top: 6px">
-                  <n-tag v-for="tag in device.tags.slice(0, 4)" :key="tag" size="tiny" :bordered="false">
-                    {{ tag }}
-                  </n-tag>
-                  <span v-if="device.tags.length > 4" class="muted small-text">+{{ device.tags.length - 4 }}</span>
-                </div>
-              </td>
-              <td>
-                <status-tag :status="liveStatus(device)" />
-                <div v-if="device.last_online_at" class="muted small-text" style="margin-top: 5px">
-                  最近在线 {{ formatTime(device.last_online_at) }}
-                </div>
-              </td>
-              <td>
-                <div>{{ DRIVER_LABELS[device.power_driver_type] ?? device.power_driver_type }}</div>
-                <div v-if="device.power_driver_type === 'esp32c3_node'" class="muted small-text">
-                  {{ nodes.find((node) => node.id === device.power_node_id)?.name ?? device.power_node_id }} · CH{{ device.power_channel }}
-                </div>
-              </td>
-              <td>
-                <div v-if="configuredActions(device.id).length" class="quick-actions">
-                  <button
-                    v-for="item in configuredActions(device.id).filter((action) => action.action !== 'force_power_off' || auth.isAdmin)"
-                    :key="item.action"
-                    type="button"
-                    class="mini-action"
-                    :class="quickActionType(item.action)"
-                    :disabled="!device.enabled"
-                    @click="openExecute(device, item.action)"
-                  >
-                    {{ ACTION_LABELS[item.action] ?? item.action }}
-                  </button>
-                </div>
-                <span v-else class="muted small-text">未配置</span>
-              </td>
-              <td class="muted small-text">{{ formatTime(device.last_status_at) }}</td>
-              <td>
-                <n-switch
-                  :value="device.enabled"
-                  :loading="enablingId === device.id"
-                  :disabled="!auth.isAdmin"
-                  @update:value="(value: boolean) => toggleEnabled(device, value)"
-                />
-              </td>
-              <td>
-                <div class="row gap-sm">
-                  <n-button size="tiny" secondary @click="router.push(`/devices/${device.id}`)">
-                    {{ auth.isAdmin ? '配置' : '详情' }}
-                  </n-button>
-                  <n-button v-if="auth.isAdmin" size="tiny" quaternary type="error" @click="removeDevice(device)">
-                    删除
-                  </n-button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+      <div v-else class="device-card-grid">
+        <article
+          v-for="device in filteredDevices"
+          :key="device.id"
+          class="device-card"
+          :class="{ disabled: !device.enabled }"
+        >
+          <div class="row-between device-head">
+            <div>
+              <button class="name-link" type="button" @click="router.push(`/devices/${device.id}`)">
+                {{ device.name }}
+              </button>
+              <div class="muted small-text">
+                {{ FORM_FACTOR_LABELS[device.form_factor] ?? device.form_factor }}
+              </div>
+            </div>
+            <status-tag :status="liveStatus(device)" />
+          </div>
+
+          <div v-if="device.tags.length" class="tag-list">
+            <n-tag v-for="tag in device.tags.slice(0, 4)" :key="tag" size="tiny" :bordered="false">
+              {{ tag }}
+            </n-tag>
+            <span v-if="device.tags.length > 4" class="muted small-text">+{{ device.tags.length - 4 }}</span>
+          </div>
+          <p v-else class="device-description muted small-text">
+            {{ device.description || '暂无描述' }}
+          </p>
+
+          <div class="device-meta-grid">
+            <div>
+              <span>执行方式</span>
+              <strong>{{ DRIVER_LABELS[device.power_driver_type] ?? device.power_driver_type }}</strong>
+              <small v-if="device.power_driver_type === 'esp32c3_node'" class="mono">
+                {{ nodes.find((node) => node.id === device.power_node_id)?.name ?? device.power_node_id }} · CH{{ device.power_channel }}
+              </small>
+            </div>
+            <div>
+              <span>最后检测</span>
+              <strong>{{ formatTime(device.last_status_at) }}</strong>
+              <small v-if="device.last_online_at">
+                最近在线 {{ formatTime(device.last_online_at) }}
+              </small>
+            </div>
+          </div>
+
+          <div class="device-actions-block">
+            <div class="device-card-label">快捷动作</div>
+            <div v-if="configuredActions(device.id).length" class="quick-actions">
+              <button
+                v-for="item in configuredActions(device.id).filter((action) => action.action !== 'force_power_off' || auth.isAdmin)"
+                :key="item.action"
+                type="button"
+                class="mini-action"
+                :class="quickActionType(item.action)"
+                :disabled="!device.enabled"
+                @click="openExecute(device, item.action)"
+              >
+                {{ ACTION_LABELS[item.action] ?? item.action }}
+              </button>
+            </div>
+            <span v-else class="muted small-text">尚未配置动作</span>
+          </div>
+
+          <div class="device-footer">
+            <label class="row small-text">
+              <n-switch
+                :value="device.enabled"
+                :loading="enablingId === device.id"
+                :disabled="!auth.isAdmin"
+                @update:value="(value: boolean) => toggleEnabled(device, value)"
+              />
+              <span :class="device.enabled ? 'ok-text' : 'muted'">{{ device.enabled ? '已启用' : '已禁用' }}</span>
+            </label>
+            <div class="row gap-sm">
+              <n-button size="tiny" secondary @click="router.push(`/devices/${device.id}`)">
+                {{ auth.isAdmin ? '配置' : '详情' }}
+              </n-button>
+              <n-button v-if="auth.isAdmin" size="tiny" quaternary type="error" @click="removeDevice(device)">
+                删除
+              </n-button>
+            </div>
+          </div>
+        </article>
       </div>
     </section>
 
@@ -509,6 +516,90 @@ onMounted(() => {
   flex-wrap: wrap;
   flex: 1;
 }
+.device-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+  gap: 14px;
+}
+.device-card {
+  padding: 16px;
+  border: 1px solid var(--pd-border);
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--pd-panel-solid) 76%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.device-card.disabled {
+  opacity: 0.72;
+}
+.device-head {
+  align-items: flex-start;
+}
+.tag-list {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.device-description {
+  min-height: 18px;
+  margin: 0;
+}
+.device-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.device-meta-grid > div {
+  min-width: 0;
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--pd-bg) 55%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.device-meta-grid span,
+.device-meta-grid strong,
+.device-meta-grid small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.device-meta-grid span,
+.device-card-label {
+  color: var(--pd-muted);
+  font-size: 9px;
+  font-weight: 750;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.device-meta-grid strong {
+  font-size: 12px;
+}
+.device-meta-grid small {
+  color: var(--pd-muted);
+  font-size: 10px;
+}
+.device-actions-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.device-footer {
+  margin-top: auto;
+  padding-top: 11px;
+  border-top: 1px solid var(--pd-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ok-text {
+  color: #10b981;
+}
 .name-link {
   padding: 0;
   border: 0;
@@ -525,7 +616,6 @@ onMounted(() => {
   display: flex;
   gap: 5px;
   flex-wrap: wrap;
-  max-width: 240px;
 }
 .mini-action {
   padding: 4px 7px;
@@ -550,5 +640,11 @@ onMounted(() => {
 .mini-action:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+@media (max-width: 620px) {
+  .device-card-grid,
+  .device-meta-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

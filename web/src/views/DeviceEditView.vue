@@ -713,67 +713,63 @@ onMounted(() => {
         <div v-if="!detail?.probes.length" class="empty-state">
           尚未配置探测器。建议至少添加 TCP SSH 端口与 Ping；检测结果才会从 unknown 变为可观察状态。
         </div>
-        <div v-else class="table-wrap">
-          <table class="pd-table">
-            <thead>
-              <tr>
-                <th>探测器</th>
-                <th>最近结果</th>
-                <th>周期 / 超时</th>
-                <th>最后检测</th>
-                <th>启用</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="probe in detail.probes" :key="probe.id">
-                <td>
-                  <strong>{{ probe.name }}</strong>
-                  <div class="muted small-text">
-                    {{ PROBE_LABELS[probe.kind] ?? probe.kind }} · 优先级 {{ probe.priority }} · 权重 {{ probe.weight }}
-                  </div>
-                </td>
-                <td>
-                  <status-tag :status="probe.last_state" />
-                  <div v-if="probe.last_latency_ms !== null" class="muted small-text" style="margin-top: 4px">
-                    {{ probe.last_latency_ms }} ms
-                  </div>
-                  <div v-if="probe.last_error" class="danger-text small-text" style="margin-top: 4px">
-                    {{ probe.last_error }}
-                  </div>
-                </td>
-                <td class="muted small-text">
-                  {{ probe.interval_ms }} ms / {{ probe.timeout_ms }} ms
-                  <div>重试 {{ probe.retry }} 次</div>
-                </td>
-                <td class="muted small-text">{{ formatTime(probe.last_checked_at) }}</td>
-                <td>
-                  <n-switch
-                    :value="probe.enabled"
-                    :loading="updatingProbeId === probe.id"
-                    :disabled="!auth.isAdmin"
-                    @update:value="(value: boolean) => toggleProbe(probe, value)"
-                  />
-                </td>
-                <td>
-                  <div class="row gap-sm">
-                    <n-button
-                      size="tiny"
-                      secondary
-                      :loading="testingProbeId === probe.id"
-                      @click="testProbe(probe)"
-                    >
-                      测试
-                    </n-button>
-                    <n-button v-if="auth.isAdmin" size="tiny" @click="openProbeEditor(probe)">编辑</n-button>
-                    <n-button v-if="auth.isAdmin" size="tiny" quaternary type="error" @click="deleteProbe(probe)">
-                      删除
-                    </n-button>
-                  </div>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+        <div v-else class="probe-card-grid">
+          <article v-for="probe in detail.probes" :key="probe.id" class="probe-config-card">
+            <div class="row-between">
+              <div>
+                <strong>{{ probe.name }}</strong>
+                <div class="muted small-text">
+                  {{ PROBE_LABELS[probe.kind] ?? probe.kind }} · 优先级 {{ probe.priority }} · 权重 {{ probe.weight }}
+                </div>
+              </div>
+              <status-tag :status="probe.last_state" />
+            </div>
+            <div v-if="probe.last_latency_ms !== null || probe.last_error" class="probe-result-box">
+              <span v-if="probe.last_latency_ms !== null">延迟 {{ probe.last_latency_ms }} ms</span>
+              <span v-if="probe.last_error" class="danger-text">{{ probe.last_error }}</span>
+            </div>
+            <div class="probe-facts">
+              <div>
+                <span>周期 / 超时</span>
+                <strong>{{ probe.interval_ms }} / {{ probe.timeout_ms }} ms</strong>
+              </div>
+              <div>
+                <span>重试</span>
+                <strong>{{ probe.retry }} 次</strong>
+              </div>
+              <div>
+                <span>最后检测</span>
+                <strong>{{ formatTime(probe.last_checked_at) }}</strong>
+              </div>
+            </div>
+            <div class="probe-card-footer">
+              <label class="row small-text">
+                <n-switch
+                  :value="probe.enabled"
+                  :loading="updatingProbeId === probe.id"
+                  :disabled="!auth.isAdmin"
+                  @update:value="(value: boolean) => toggleProbe(probe, value)"
+                />
+                <span :class="probe.enabled ? 'enabled-text' : 'muted'">
+                  {{ probe.enabled ? '已启用' : '已禁用' }}
+                </span>
+              </label>
+              <div class="row gap-sm">
+                <n-button
+                  size="tiny"
+                  secondary
+                  :loading="testingProbeId === probe.id"
+                  @click="testProbe(probe)"
+                >
+                  测试
+                </n-button>
+                <n-button v-if="auth.isAdmin" size="tiny" @click="openProbeEditor(probe)">编辑</n-button>
+                <n-button v-if="auth.isAdmin" size="tiny" quaternary type="error" @click="deleteProbe(probe)">
+                  删除
+                </n-button>
+              </div>
+            </div>
+          </article>
         </div>
       </section>
 
@@ -789,30 +785,22 @@ onMounted(() => {
         </div>
 
         <div v-if="!detail?.recent_logs.length" class="empty-state">该设备还没有操作日志。</div>
-        <div v-else class="table-wrap">
-          <table class="pd-table">
-            <thead>
-              <tr>
-                <th>时间</th>
-                <th>动作</th>
-                <th>来源</th>
-                <th>状态</th>
-                <th>结果 / 错误</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="log in detail.recent_logs" :key="log.id">
-                <td class="muted small-text">{{ formatDateTime(log.start_time) }}</td>
-                <td>{{ ACTION_LABELS[log.action] ?? log.action }}</td>
-                <td>{{ log.trigger_source }}</td>
-                <td><status-tag :status="log.status" /></td>
-                <td class="small-text">
-                  <span v-if="log.error" class="danger-text">{{ log.error }}</span>
-                  <span v-else>{{ log.output || '—' }}</span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+        <div v-else class="recent-log-list">
+          <article v-for="log in detail.recent_logs" :key="log.id" class="recent-log-card">
+            <div class="row-between">
+              <div class="row">
+                <strong>{{ ACTION_LABELS[log.action] ?? log.action }}</strong>
+                <status-tag :status="log.status" />
+              </div>
+              <span class="muted small-text">{{ formatDateTime(log.start_time) }}</span>
+            </div>
+            <div class="muted small-text">
+              来源 {{ log.trigger_source }} · 日志 #{{ log.id }}
+            </div>
+            <div class="recent-log-result" :class="{ 'has-error': log.error }">
+              {{ log.error || log.output || '—' }}
+            </div>
+          </article>
         </div>
       </section>
     </div>
@@ -937,6 +925,94 @@ onMounted(() => {
 .action-buttons {
   margin-top: auto;
 }
+.probe-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+  gap: 12px;
+}
+.probe-config-card {
+  padding: 14px;
+  border: 1px solid var(--pd-border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--pd-panel-solid) 74%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.probe-result-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--pd-bg) 55%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+}
+.probe-facts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+.probe-facts > div {
+  min-width: 0;
+  padding: 7px 8px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--pd-bg) 55%, transparent);
+}
+.probe-facts span,
+.probe-facts strong {
+  display: block;
+}
+.probe-facts span {
+  margin-bottom: 2px;
+  color: var(--pd-muted);
+  font-size: 9px;
+  font-weight: 700;
+}
+.probe-facts strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 10px;
+  white-space: nowrap;
+}
+.probe-card-footer {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--pd-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.enabled-text {
+  color: #10b981;
+}
+.recent-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.recent-log-card {
+  padding: 11px 12px;
+  border: 1px solid var(--pd-border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--pd-panel-solid) 68%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.recent-log-result {
+  overflow: hidden;
+  color: var(--pd-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.recent-log-result.has-error {
+  color: var(--pd-danger);
+}
 @media (max-width: 1120px) {
   .action-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -944,8 +1020,15 @@ onMounted(() => {
 }
 @media (max-width: 760px) {
   .status-panel,
-  .action-grid {
+  .action-grid,
+  .probe-card-grid {
     grid-template-columns: 1fr;
+  }
+  .probe-facts {
+    grid-template-columns: 1fr;
+  }
+  .recent-log-result {
+    white-space: normal;
   }
 }
 </style>

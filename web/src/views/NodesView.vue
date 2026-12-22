@@ -956,62 +956,62 @@ onMounted(() => {
       <div v-if="enrollmentTokens.length === 0" class="muted small-text">
         尚未创建自动注册令牌。点击右上角“创建自动注册令牌”即可。
       </div>
-      <div v-else class="table-wrap">
-        <table class="pd-table">
-          <thead>
-            <tr>
-              <th>名称</th>
-              <th>允许 CIDR</th>
-              <th>使用次数</th>
-              <th>有效期</th>
-              <th>Token 指纹</th>
-              <th>状态</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="token in enrollmentTokens" :key="token.id">
-              <td>
-                <strong>{{ token.name }}</strong>
-                <div class="muted small-text mono">{{ token.id }}</div>
-              </td>
-              <td class="mono small-text">{{ token.allowed_cidrs.length ? token.allowed_cidrs.join(', ') : '不限' }}</td>
-              <td>{{ token.use_count }} / {{ token.max_uses }}</td>
-              <td>{{ formatTime(token.expires_at) }}</td>
-              <td class="mono">{{ token.secret_hint || '—' }}</td>
-              <td>
-                <n-tag
-                  v-if="token.revoked_at"
-                  size="small"
-                  type="error"
-                  :bordered="false"
-                >
-                  已撤销
-                </n-tag>
-                <n-tag
-                  v-else-if="token.use_count >= token.max_uses"
-                  size="small"
-                  type="warning"
-                  :bordered="false"
-                >
-                  已用尽
-                </n-tag>
-                <n-tag v-else size="small" type="success" :bordered="false">可用</n-tag>
-              </td>
-              <td>
-                <n-button
-                  v-if="!token.revoked_at"
-                  size="tiny"
-                  quaternary
-                  type="error"
-                  @click="revokeEnrollmentToken(token)"
-                >
-                  撤销
-                </n-button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+      <div v-else class="enrollment-card-grid">
+        <article
+          v-for="token in enrollmentTokens"
+          :key="token.id"
+          class="node-detail-card"
+          :class="{ 'muted-card': Boolean(token.revoked_at || token.use_count >= token.max_uses) }"
+        >
+          <div class="row-between">
+            <div>
+              <strong>{{ token.name }}</strong>
+              <div class="muted small-text mono">{{ token.id }}</div>
+            </div>
+            <n-tag v-if="token.revoked_at" size="small" type="error" :bordered="false">
+              已撤销
+            </n-tag>
+            <n-tag
+              v-else-if="token.use_count >= token.max_uses"
+              size="small"
+              type="warning"
+              :bordered="false"
+            >
+              已用尽
+            </n-tag>
+            <n-tag v-else size="small" type="success" :bordered="false">可用</n-tag>
+          </div>
+          <div class="node-detail-grid">
+            <div>
+              <span>允许 CIDR</span>
+              <strong class="mono small-text">
+                {{ token.allowed_cidrs.length ? token.allowed_cidrs.join(', ') : '不限' }}
+              </strong>
+            </div>
+            <div>
+              <span>使用次数</span>
+              <strong>{{ token.use_count }} / {{ token.max_uses }}</strong>
+            </div>
+            <div>
+              <span>有效期</span>
+              <strong>{{ formatTime(token.expires_at) }}</strong>
+            </div>
+            <div>
+              <span>Token 指纹</span>
+              <strong class="mono">{{ token.secret_hint || '—' }}</strong>
+            </div>
+          </div>
+          <div v-if="!token.revoked_at" class="row row-end">
+            <n-button
+              size="tiny"
+              secondary
+              type="error"
+              @click="revokeEnrollmentToken(token)"
+            >
+              撤销令牌
+            </n-button>
+          </div>
+        </article>
       </div>
     </section>
 
@@ -1112,42 +1112,46 @@ onMounted(() => {
             </div>
           </div>
 
-          <div class="table-wrap">
-            <table class="pd-table channel-table">
-              <thead>
-                <tr>
-                  <th>通道</th>
-                  <th>名称</th>
-                  <th>GPIO</th>
-                  <th>常态 / 有效</th>
-                  <th>默认 / 最大脉冲</th>
-                  <th>测试</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="channel in node.channels" :key="channel.channel">
-                  <td><strong>CH{{ channel.channel }}</strong></td>
-                  <td>{{ channel.name || '未命名' }}</td>
-                  <td class="mono">GPIO{{ channel.gpio ?? '—' }}</td>
-                  <td>{{ channel.idle_level }} → {{ channel.active_level }}</td>
-                  <td>{{ channel.pulse_ms }} / {{ channel.max_pulse_ms }} ms</td>
-                  <td>
-                    <n-button
-                      v-if="auth.isAdmin"
-                      size="tiny"
-                      quaternary
-                      type="warning"
-                      :disabled="!node.enabled"
-                      @click="openRelayTest(node, channel)"
-                    >
-                      脉冲测试
-                    </n-button>
-                    <span v-else class="muted small-text">仅管理员</span>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
+          <div v-if="node.channels.length" class="channel-card-grid">
+            <article v-for="channel in node.channels" :key="channel.channel" class="channel-card">
+              <div class="row-between">
+                <div>
+                  <strong>CH{{ channel.channel }}</strong>
+                  <span class="muted small-text"> · {{ channel.name || '未命名' }}</span>
+                </div>
+                <n-button
+                  v-if="auth.isAdmin"
+                  size="tiny"
+                  secondary
+                  type="warning"
+                  :disabled="!node.enabled"
+                  @click="openRelayTest(node, channel)"
+                >
+                  脉冲测试
+                </n-button>
+                <span v-else class="muted small-text">仅管理员可测试</span>
+              </div>
+              <div class="channel-facts">
+                <div>
+                  <span>GPIO</span>
+                  <strong class="mono">GPIO{{ channel.gpio ?? '—' }}</strong>
+                </div>
+                <div>
+                  <span>常态 → 有效</span>
+                  <strong>{{ channel.idle_level }} → {{ channel.active_level }}</strong>
+                </div>
+                <div>
+                  <span>默认脉冲</span>
+                  <strong>{{ channel.pulse_ms }} ms</strong>
+                </div>
+                <div>
+                  <span>最大脉冲</span>
+                  <strong>{{ channel.max_pulse_ms }} ms</strong>
+                </div>
+              </div>
+            </article>
           </div>
+          <div v-else class="muted small-text">该节点尚未配置继电器通道。</div>
 
           <div class="row node-actions">
             <n-button size="small" secondary @click="openStatus(node)">查看实时状态</n-button>
@@ -1550,37 +1554,45 @@ onMounted(() => {
             </strong>
           </div>
         </div>
-        <div class="table-wrap">
-          <table class="pd-table">
-            <thead>
-              <tr>
-                <th>通道</th>
-                <th>GPIO</th>
-                <th>当前电平</th>
-                <th>常态 / 有效</th>
-                <th>忙碌</th>
-                <th>累计脉冲</th>
-                <th>最近脉冲</th>
-                <th>故障</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="channel in runtimeStatuses[statusModal.node.id].channels" :key="channel.channel">
-                <td><strong>CH{{ channel.channel }}</strong> {{ channel.name }}</td>
-                <td>GPIO{{ channel.gpio ?? '—' }}</td>
-                <td>{{ channel.level }}</td>
-                <td>{{ channel.idle_level }} → {{ channel.active_level }}</td>
-                <td>{{ channel.busy ? `是（至 ${channel.busy_until_ms}）` : '否' }}</td>
-                <td>{{ channel.pulses }}</td>
-                <td>{{ channel.last_pulse_ms }} ms</td>
-                <td>
-                  <n-tag size="small" :type="channel.fault ? 'error' : 'success'" :bordered="false">
-                    {{ channel.fault ? '故障' : '正常' }}
-                  </n-tag>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+        <div class="runtime-channel-grid">
+          <article
+            v-for="channel in runtimeStatuses[statusModal.node.id].channels"
+            :key="channel.channel"
+            class="node-detail-card runtime-channel-card"
+            :class="{ fault: channel.fault, busy: channel.busy }"
+          >
+            <div class="row-between">
+              <div>
+                <strong>CH{{ channel.channel }}</strong>
+                <span class="muted small-text"> · {{ channel.name || '未命名' }}</span>
+              </div>
+              <n-tag size="small" :type="channel.fault ? 'error' : 'success'" :bordered="false">
+                {{ channel.fault ? '故障' : '正常' }}
+              </n-tag>
+            </div>
+            <div class="node-detail-grid">
+              <div>
+                <span>GPIO / 当前电平</span>
+                <strong>GPIO{{ channel.gpio ?? '—' }} · {{ channel.level }}</strong>
+              </div>
+              <div>
+                <span>常态 → 有效</span>
+                <strong>{{ channel.idle_level }} → {{ channel.active_level }}</strong>
+              </div>
+              <div>
+                <span>忙碌状态</span>
+                <strong>{{ channel.busy ? `是（至 ${channel.busy_until_ms}）` : '否' }}</strong>
+              </div>
+              <div>
+                <span>累计脉冲</span>
+                <strong>{{ channel.pulses }} 次</strong>
+              </div>
+              <div>
+                <span>最近脉冲</span>
+                <strong>{{ channel.last_pulse_ms }} ms</strong>
+              </div>
+            </div>
+          </article>
         </div>
         <div class="row row-end">
           <n-button secondary @click="statusModal.node && testNode(statusModal.node, true)">重新测试</n-button>
@@ -1784,38 +1796,39 @@ onMounted(() => {
                 }))"
               />
             </label>
-            <div class="table-wrap">
-              <table class="pd-table">
-                <thead>
-                  <tr>
-                    <th>版本</th>
-                    <th>文件</th>
-                    <th>大小</th>
-                    <th>SHA-256</th>
-                    <th>上传时间</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="image in firmwareImages" :key="image.id">
-                    <td><strong>{{ image.version }}</strong></td>
-                    <td>{{ image.filename }}</td>
-                    <td>{{ Math.ceil(image.size_bytes / 1024) }} KB</td>
-                    <td class="mono small-text">{{ image.sha256.slice(0, 16) }}…</td>
-                    <td>{{ formatTime(image.created_at) }}</td>
-                    <td>
-                      <n-button
-                        size="tiny"
-                        quaternary
-                        type="error"
-                        @click="deleteFirmware(image)"
-                      >
-                        删除
-                      </n-button>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
+            <div class="firmware-card-grid">
+              <article v-for="image in firmwareImages" :key="image.id" class="node-detail-card">
+                <div class="row-between">
+                  <div>
+                    <strong>{{ image.version }}</strong>
+                    <div class="muted small-text mono">{{ image.filename }}</div>
+                  </div>
+                  <n-button
+                    size="tiny"
+                    secondary
+                    type="error"
+                    @click="deleteFirmware(image)"
+                  >
+                    删除
+                  </n-button>
+                </div>
+                <div class="node-detail-grid">
+                  <div>
+                    <span>文件大小</span>
+                    <strong>{{ Math.ceil(image.size_bytes / 1024) }} KB</strong>
+                  </div>
+                  <div>
+                    <span>上传时间</span>
+                    <strong>{{ formatTime(image.created_at) }}</strong>
+                  </div>
+                  <div class="span-2">
+                    <span>SHA-256</span>
+                    <strong class="mono small-text" :title="image.sha256">
+                      {{ image.sha256.slice(0, 16) }}…
+                    </strong>
+                  </div>
+                </div>
+              </article>
             </div>
           </template>
 
@@ -1947,10 +1960,68 @@ onMounted(() => {
   font-size: 12px;
   font-weight: 650;
 }
-.channel-table td,
-.channel-table th {
-  padding-top: 8px;
-  padding-bottom: 8px;
+.enrollment-card-grid,
+.channel-card-grid,
+.runtime-channel-grid,
+.firmware-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 11px;
+}
+.node-detail-card,
+.channel-card {
+  padding: 13px 14px;
+  border: 1px solid var(--pd-border);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--pd-panel-solid) 72%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.muted-card {
+  opacity: 0.72;
+}
+.node-detail-grid,
+.channel-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+.node-detail-grid > div,
+.channel-facts > div {
+  min-width: 0;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--pd-bg) 55%, transparent);
+}
+.node-detail-grid .span-2 {
+  grid-column: 1 / -1;
+}
+.node-detail-grid span,
+.node-detail-grid strong,
+.channel-facts span,
+.channel-facts strong {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.node-detail-grid span,
+.channel-facts span {
+  margin-bottom: 2px;
+  color: var(--pd-muted);
+  font-size: 9px;
+  font-weight: 750;
+}
+.node-detail-grid strong,
+.channel-facts strong {
+  font-size: 11px;
+}
+.runtime-channel-card.fault {
+  border-color: rgba(220, 38, 38, 0.45);
+  background: color-mix(in srgb, var(--pd-danger) 5%, var(--pd-panel-solid));
+}
+.runtime-channel-card.busy {
+  border-color: rgba(217, 119, 6, 0.45);
 }
 .node-actions {
   padding-top: 4px;
@@ -2057,6 +2128,14 @@ onMounted(() => {
   .node-meta,
   .status-summary,
   .channel-fields {
+    grid-template-columns: 1fr;
+  }
+  .enrollment-card-grid,
+  .channel-card-grid,
+  .runtime-channel-grid,
+  .firmware-card-grid,
+  .node-detail-grid,
+  .channel-facts {
     grid-template-columns: 1fr;
   }
 }
