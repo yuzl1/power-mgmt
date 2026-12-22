@@ -218,14 +218,14 @@ mod linux_icmp {
             .map_err(|_| PingError::Timeout { sent: 0 })?
             .map_err(|err| PingError::Unavailable(format!("could not resolve ping host: {err}")))?
             .collect::<Vec<_>>();
-        Ok(addresses
+        addresses
             .iter()
             .find(|address| address.is_ipv4())
             .or_else(|| addresses.first())
             .map(|address| address.ip())
             .ok_or_else(|| {
                 PingError::Unavailable(format!("ping host {host} resolved to no addresses"))
-            })?)
+            })
     }
 
     fn ping_blocking(
