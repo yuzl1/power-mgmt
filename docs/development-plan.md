@@ -12,9 +12,9 @@
 
 - 中心服务：Rust/Axum/SQLx + SQLite、内嵌 Vue 3 管理端、JWT + RBAC、机密加密、动态动作/探测器编排、设备级锁、热加载、WebSocket、操作日志。
 - 混合电源驱动：本地 GPIO、USB LCUS 串口继电器、USB HID 继电器、ESP32-C3 节点、WOL、SSH、HTTP Webhook、MQTT、结构化脚本；Ping/TCP/SSH/HTTP/脚本探测器与四种聚合策略。
-- ESP32-C3 2.0.0：固定 AP 密码 + 独立设备管理员密码、强制门户、STA mDNS、串口 CLI、GPIO9 短按临时配网/长按 5s 清 NVS、候选 Wi-Fi 自动回滚、Enrollment Token 自动注册、心跳、双槽 NVS、远程改 Wi-Fi、双槽 OTA 与启动确认、8s task watchdog。
+- ESP32-C3 2.0.2：开放配网 AP（无密码）+ 独立设备管理员密码（默认 admin）、本地管理页扫描 2.4GHz Wi-Fi/点选自动填入 SSID、强制门户、STA mDNS、串口 CLI、GPIO9 短按临时配网/长按 5s 清 NVS、候选 Wi-Fi 自动回滚、Enrollment Token 自动注册、心跳、双槽 NVS、远程改 Wi-Fi、双槽 OTA 与启动确认、8s task watchdog。
 - 拓扑与发现：服务端/节点端口、RV1106 引脚、设备控制链路、Wi-Fi、MAC→IP 候选及来源置信度（静态映射、节点心跳、dnsmasq/Kea lease、ARP、ip neigh、手工关联）。
-- 构建与交付：ARMv7 `powerd`、ESP32-C3 固件 `.bin`/`manifest.json`/zip、基于 `yuzl1/RV06_03_Linux_SDK` 的 RV1106 SD 镜像；`powerd self-update` 与 Buildroot/systemd 自动更新；GitHub Actions 构建与 Release 产物。
+- 构建与交付：ARMv7 `powerd`、ESP32-C3 固件 `.bin`/`manifest.json`/zip、基于 `yuzl1/RV06_03_Linux_SDK` 的 RV1106 SD 镜像；服务端内嵌 mDNS（默认 `http://powerd.local`、监听 `80` 可配置）、`powerd self-update` 与 Buildroot/systemd 自动更新；GitHub Actions 构建与 Release 产物。
 
 仍需要真实硬件验收的边界：ESP32-C3 Super Mini 实际联网/OTA/回滚、光耦继电器机械动作、主板/笔记本 POWER SW 与 RESET SW、USB 串口/HID 继电器和 50 设备长稳测试。上面的里程碑保留为后续生产硬化与验收跟踪框架。
 

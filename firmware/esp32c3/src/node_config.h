@@ -7,7 +7,7 @@
 
 namespace powernode {
 
-constexpr const char* kFirmwareVersion = "2.0.0";
+constexpr const char* kFirmwareVersion = "2.0.2";
 constexpr uint32_t kMinPulseMs = 10;
 constexpr uint32_t kMaxShortPulseMs = 1000;
 constexpr uint32_t kMinForceOffMs = 4000;
@@ -33,16 +33,14 @@ constexpr uint32_t kClockRetryIntervalMs = 10000;
 constexpr uint32_t kAnnounceDefaultIntervalMs = 5000;
 constexpr uint32_t kOtaMinImageBytes = 1024;
 constexpr uint32_t kOtaMaxImageBytes = 1310720;
+constexpr const char* kDefaultServerUrl = "http://powerd.local";
 
-// Fixed credentials, configurable at compile time via build_flags:
-//   -DPOWER_NODE_AP_PASSWORD='"..."'
+// Local management credentials, configurable at compile time via build_flags:
 //   -DPOWER_NODE_ADMIN_PASSWORD='"..."'
-// Change both before building production firmware.
-#ifndef POWER_NODE_AP_PASSWORD
-#define POWER_NODE_AP_PASSWORD "LubanCatPowerAP"
-#endif
+// The provisioning AP is open by design; change the default admin password
+// before building production firmware.
 #ifndef POWER_NODE_ADMIN_PASSWORD
-#define POWER_NODE_ADMIN_PASSWORD "LubanCatPowerAdmin"
+#define POWER_NODE_ADMIN_PASSWORD "admin"
 #endif
 
 struct ChannelConfig {

@@ -214,6 +214,6 @@ jobs:
 
             ## RV1106 部署
 
-            解压 SD 镜像包，用瑞芯微工具刷写 `update.img`。首次启动自动生成 `/etc/powerd/powerd.env`，初始管理员凭据仅 root 可读，位于 `/root/powerd-admin-password.txt`。管理页面默认端口 `18080`。
+            解压 SD 镜像包，用瑞芯微工具刷写 `update.img`。首次启动自动生成 `/etc/powerd/powerd.env`，初始管理员凭据仅 root 可读，位于 `/root/powerd-admin-password.txt`。管理页面默认监听 `0.0.0.0:80` 并发布 `http://powerd.local`（`POWERD_BIND` 可配置，同网段 DNS/mDNS 不可用时可用 `http://<板端IP>`）。
           files: |
             bundle/*

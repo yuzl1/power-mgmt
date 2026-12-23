@@ -130,7 +130,9 @@ if [[ ! -f /etc/powerd/powerd.env ]]; then
   OLD_UMASK="$(umask)"
   umask 077
   cat > /etc/powerd/powerd.env <<EOF
-POWERD_BIND=0.0.0.0:18080
+POWERD_BIND=0.0.0.0:80
+POWERD_MDNS_ENABLED=true
+POWERD_MDNS_HOSTNAME=powerd
 POWERD_DB=/var/lib/powerd/powerd.db
 POWERD_MASTER_KEY_FILE=/var/lib/powerd/master.key
 POWERD_JWT_KEY_FILE=/var/lib/powerd/jwt.key

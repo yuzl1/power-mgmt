@@ -582,7 +582,7 @@ fn classify_service(port: u16, process: Option<&str>) -> String {
         443 => "https".into(),
         1883 => "mqtt".into(),
         5353 => "mdns".into(),
-        18080 => "powerd (expected)".into(),
+        18080 => "powerd (legacy)".into(),
         _ => process.unwrap_or("unknown").to_string(),
     }
 }
@@ -621,10 +621,10 @@ fn socket_owners() -> HashMap<u64, (i32, String)> {
 }
 
 fn expected_powerd_port() -> u16 {
-    let bind = std::env::var("POWERD_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
+    let bind = std::env::var("POWERD_BIND").unwrap_or_else(|_| "0.0.0.0:80".into());
     bind.rsplit_once(':')
         .and_then(|(_, port)| port.parse::<u16>().ok())
-        .unwrap_or(8080)
+        .unwrap_or(80)
 }
 
 pub fn collect_live_service_ports() -> Vec<ServicePort> {

@@ -947,10 +947,9 @@ onMounted(() => {
         </n-button>
       </div>
       <n-alert type="info" :show-icon="false">
-        配网流程：刷机 → 手机/电脑连接 <code>PowerNode-XXXXXX</code>（默认 AP 密码
-        <code>LubanCatPowerAP</code>，生产构建应覆盖宏）→ 打开
-        <code>http://192.168.4.1/manage</code> → 输入独立管理员密码（默认
-        <code>LubanCatPowerAdmin</code>）→ 填写 Wi-Fi、服务端 URL、下面创建的一次性 Enrollment Token、节点名与通道 JSON。
+        配网流程：刷机 → 手机/电脑连接开放热点 <code>PowerNode-XXXXXX</code>（AP 无密码）→ 打开
+        <code>http://192.168.4.1/manage</code> → 输入设备管理员密码（默认
+        <code>admin</code>，生产构建建议覆盖宏）→ 点击“扫描附近 2.4GHz Wi-Fi”并点选 SSID 自动填入（密码手动输入），再填写服务端 URL、下面创建的一次性 Enrollment Token、节点名与通道 JSON。
         联网后可通过 <code>http://powernode-xxxxxx.local/manage</code> 或节点 IP 管理；GPIO9 短按也可临时进入配网，不清除旧配置。
       </n-alert>
       <div v-if="enrollmentTokens.length === 0" class="muted small-text">
@@ -1371,7 +1370,8 @@ onMounted(() => {
         </div>
         <div class="muted small-text">
           手机或电脑连接 AP <code>PowerNode-XXXXXX</code>，打开 <code>http://192.168.4.1/manage</code>，
-          使用管理员密码登录后填写上述两项、Wi-Fi、服务端 URL 与通道配置。
+          使用管理员密码登录后填写上述两项、Wi-Fi、服务端 URL（默认已填
+          <code>http://powerd.local</code>）与通道配置。
         </div>
       </div>
       <template #footer>
@@ -1657,9 +1657,9 @@ onMounted(() => {
       <div v-else-if="provisioningModal.data" class="stack">
         <n-alert type="info" title="推荐：自动注册完成首次配网">
           1. 通过 USB 刷入 <code>powernode-c3-4mb-*.bin</code>；2. 手机/电脑连接
-          <code>PowerNode-XXXXXX</code>，默认密码 <code>LubanCatPowerAP</code>；3. 打开
-          <code>http://192.168.4.1/manage</code> 并使用独立管理员密码登录；4. 填写 Wi-Fi、服务端 URL
-          <code>{{ provisioningModal.data.base_url }}</code>、自动注册令牌、节点名与通道 JSON；5. 节点联网后自动注册并换取独立 Token。
+          <code>PowerNode-XXXXXX</code> 开放热点（AP 无密码）；3. 打开
+          <code>http://192.168.4.1/manage</code> 并使用设备管理员密码登录（默认 <code>admin</code>）；4. 点击“扫描附近 2.4GHz Wi-Fi”选择 SSID 自动填入（密码手动输入），再填写服务端 URL
+          （默认已填 <code>http://powerd.local</code>）、自动注册令牌、节点名与通道 JSON；5. 节点联网后自动注册并换取独立 Token。
         </n-alert>
         <n-alert type="warning" title="已注册节点兼容方式">
           已注册节点仍可在本地管理页或串口 CLI 中重置 Wi-Fi、临时进入配网 AP 或恢复出厂。GPIO9 短按

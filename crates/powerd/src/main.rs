@@ -15,6 +15,7 @@ use rand::RngCore;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
+mod mdns;
 mod self_update;
 
 const HELP: &str = "powerd - remote power management service
@@ -30,7 +31,13 @@ Usage:
                  Print the compiled service version
 
 Environment:
-  POWERD_BIND              Listen address (default 127.0.0.1:8080)
+  POWERD_BIND              Listen address (default 0.0.0.0:80)
+  POWERD_MDNS_ENABLED      Publish the HTTP service via mDNS
+                           (default true for non-loopback listeners)
+  POWERD_MDNS_HOSTNAME     Single-label mDNS hostname (default powerd,
+                           published as powerd.local)
+  POWERD_MDNS_PORT         Port published in the mDNS SRV record
+                           (default: actual POWERD_BIND port)
   POWERD_DB                SQLite database path (default /var/lib/powerd/powerd.db)
   POWERD_MASTER_KEY_FILE   Secret encryption key file (0600)
   POWERD_JWT_KEY_FILE      JWT signing key file (0600)
@@ -153,6 +160,22 @@ fn env_u64(name: &str, default: u64) -> Result<u64> {
             .parse::<u64>()
             .with_context(|| format!("{name} must be an unsigned integer")),
         Err(_) => Ok(default),
+    }
+}
+
+fn env_port(name: &str, default: u16) -> Result<u16> {
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => {
+            let port = value
+                .trim()
+                .parse::<u16>()
+                .with_context(|| format!("{name} must be a port between 1 and 65535"))?;
+            if port == 0 {
+                bail!("{name} must be a port between 1 and 65535");
+            }
+            Ok(port)
+        }
+        _ => Ok(default),
     }
 }
 
@@ -331,25 +354,58 @@ async fn serve() -> Result<()> {
     service.start_background_tasks().await;
     let state = AppState::new(Arc::clone(&service), auth);
     let app = build_router(state);
-    let bind = env_or("POWERD_BIND", "127.0.0.1:8080");
+    let bind = env_or("POWERD_BIND", "0.0.0.0:80");
     let listener = TcpListener::bind(&bind)
         .await
         .with_context(|| format!("could not bind {bind}"))?;
+    let listener_addr = listener
+        .local_addr()
+        .context("could not read the listener address")?;
     tracing::info!(
         %bind,
+        listen_port = listener_addr.port(),
         database = %paths.database.display(),
         version = env!("CARGO_PKG_VERSION"),
         "powerd listening"
     );
-    axum::serve(
+    let mdns = if env_bool("POWERD_MDNS_ENABLED", !listener_addr.ip().is_loopback())? {
+        let hostname = env_or("POWERD_MDNS_HOSTNAME", mdns::DEFAULT_HOSTNAME);
+        let port = env_port("POWERD_MDNS_PORT", listener_addr.port())?;
+        match mdns::MdnsResponder::start(&hostname, port) {
+            Ok(responder) => {
+                tracing::info!(
+                    hostname = %responder.hostname(),
+                    port = responder.port(),
+                    url = %responder.url(),
+                    "mDNS responder active"
+                );
+                Some(responder)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %format!("{err:#}"),
+                    "mDNS responder unavailable; HTTP service continues"
+                );
+                None
+            }
+        }
+    } else {
+        tracing::info!("mDNS responder disabled");
+        None
+    };
+    let serve_result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await
-    .context("HTTP server failed")?;
+    .context("HTTP server failed");
+    if let Some(responder) = mdns {
+        responder.shutdown();
+    }
     tracing::info!("shutdown requested; releasing hardware relays");
     service.shutdown().await;
+    serve_result?;
     Ok(())
 }
 

@@ -11,6 +11,7 @@ embed-web = ["power-api/embed-web"]
 anyhow.workspace = true
 axum.workspace = true
 hex.workspace = true
+mdns-sd.workspace = true
 power-api = { path = "../power-api" }
 power-core = { path = "../power-core" }
 power-drivers = { path = "../power-drivers" }

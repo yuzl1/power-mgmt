@@ -62,7 +62,9 @@ ensure_config() {
         old_umask=$(umask)
         umask 077
         cat >"$ENVFILE" <<EOF
-POWERD_BIND=0.0.0.0:18080
+POWERD_BIND=0.0.0.0:80
+POWERD_MDNS_ENABLED=true
+POWERD_MDNS_HOSTNAME=powerd
 POWERD_DB=/var/lib/powerd/powerd.db
 POWERD_MASTER_KEY_FILE=/var/lib/powerd/master.key
 POWERD_JWT_KEY_FILE=/var/lib/powerd/jwt.key
@@ -120,6 +122,55 @@ configure_ping_group() {
     printf '%s %s\n' "$low" "$high" > /proc/sys/net/ipv4/ping_group_range 2>/dev/null || true
 }
 
+bind_port() {
+    value=${POWERD_BIND:-0.0.0.0:80}
+    port=${value##*:}
+    case "$port" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    printf '%s\n' "$port"
+}
+
+port_listening() {
+    netstat -lnt 2>/dev/null | grep -Eq ":$1[[:space:]]"
+}
+
+allow_unprivileged_bind() {
+    POWERD_PORT_START_RESTORE=
+    POWERD_BIND_PORT=
+    port=$(bind_port) || return 0
+    [ "$port" -ge 1 ] && [ "$port" -lt 1024 ] || return 0
+    current=$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start 2>/dev/null) || return 0
+    case "$current" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    [ "$port" -lt "$current" ] || return 0
+    if printf '%s\n' "$port" > /proc/sys/net/ipv4/ip_unprivileged_port_start 2>/dev/null; then
+        POWERD_PORT_START_RESTORE=$current
+        POWERD_BIND_PORT=$port
+    fi
+}
+
+restore_unprivileged_bind() {
+    if [ -n "${POWERD_PORT_START_RESTORE:-}" ]; then
+        printf '%s\n' "$POWERD_PORT_START_RESTORE" > /proc/sys/net/ipv4/ip_unprivileged_port_start 2>/dev/null || true
+        POWERD_PORT_START_RESTORE=
+    fi
+    POWERD_BIND_PORT=
+}
+
+wait_for_listener() {
+    [ -n "${POWERD_BIND_PORT:-}" ] || return 0
+    waited=0
+    while [ "$waited" -lt 10 ]; do
+        port_listening "$POWERD_BIND_PORT" && return 0
+        is_running || return 1
+        sleep 1
+        waited=$((waited + 1))
+    done
+    return 1
+}
+
 start() {
     ensure_config || return 1
     load_env || return 1
@@ -133,16 +184,26 @@ start() {
     chown powerd:powerd "$LOGFILE"
     chmod 0640 "$LOGFILE"
     printf "Starting %s: " "$NAME"
+    allow_unprivileged_bind
     start-stop-daemon -S -q -b -m -p "$PIDFILE" -c powerd:powerd \
         -x /bin/sh -- -c "cd /var/lib/powerd && exec $DAEMON serve >>$LOGFILE 2>&1"
     sleep 1
     if is_running; then
+        if wait_for_listener; then
+            restore_unprivileged_bind
+        elif is_running; then
+            echo "warning: $NAME has not bound port $POWERD_BIND_PORT yet; keeping the unprivileged port threshold lowered" >&2
+            POWERD_PORT_START_RESTORE=
+        else
+            restore_unprivileged_bind
+        fi
         # A live process has already completed bootstrap_admin, so the password
         # no longer needs to remain in the environment file.
         strip_bootstrap_credentials
         echo "OK"
         return 0
     fi
+    restore_unprivileged_bind
     echo "FAIL"
     tail -n 40 "$LOGFILE" >&2
     return 1

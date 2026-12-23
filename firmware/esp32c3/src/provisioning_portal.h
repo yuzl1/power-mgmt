@@ -32,6 +32,7 @@ class ProvisioningPortal {
   void handleLogin();
   void handleLogout();
   void handleManageStatus();
+  void handleWifiScan();
   void handleManageConfig();
   void handleWifiReset();
   void handleExitPortal();

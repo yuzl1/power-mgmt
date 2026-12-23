@@ -829,7 +829,7 @@ pub fn effective_pulse_ms(
   "action": "power_on", "status": "success", "started_at": "...", "ended_at": "..." } }
 
 { "type": "node.status", "data": { "node_id": "...", "online": true,
-  "firmware_version": "2.0.0", "last_seen": "..." } }
+  "firmware_version": "2.0.2", "last_seen": "..." } }
 
 { "type": "log.appended", "data": { "id": 42, "device_id": "...", "status": "success" } }
 ```
@@ -931,7 +931,7 @@ canonical = METHOD + "\n" + PATH + "\n" + timestamp_ms + "\n" + nonce + "\n" + h
 #### GET `/health`（无鉴权）
 
 ```json
-{ "ok": true, "firmware": "2.0.0", "uptime_ms": 123456 }
+{ "ok": true, "firmware": "2.0.2", "uptime_ms": 123456 }
 ```
 
 #### GET `/status`
@@ -941,7 +941,7 @@ canonical = METHOD + "\n" + PATH + "\n" + timestamp_ms + "\n" + nonce + "\n" + h
   "ok": true,
   "node_id": "pc-desk-1",
   "name": "书房台式机节点",
-  "firmware": "2.0.0",
+  "firmware": "2.0.2",
   "ip": "192.168.1.42",
   "mac": "AA:BB:CC:DD:EE:FF",
   "rssi": -61,
@@ -1027,7 +1027,7 @@ canonical = METHOD + "\n" + PATH + "\n" + timestamp_ms + "\n" + nonce + "\n" + h
 
 ```json
 {
-  "version": "2.0.1",
+  "version": "2.0.2",
   "size_bytes": 1012345,
   "sha256": "<64 位小写 hex>",
   "url": "http://<powerd>/api/v1/firmware/download/<capability>",
@@ -1044,7 +1044,7 @@ canonical = METHOD + "\n" + PATH + "\n" + timestamp_ms + "\n" + nonce + "\n" + h
   "ok": true,
   "state": "downloading",
   "message": "OTA download scheduled",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "request_id": "01J...",
   "downloaded_bytes": 524288,
   "total_bytes": 1012345
@@ -1063,9 +1063,9 @@ canonical = METHOD + "\n" + PATH + "\n" + timestamp_ms + "\n" + nonce + "\n" + h
 
 ### 7.4 配网流程
 
-1. 首次启动或 NVS 无 Wi-Fi 配置时进入 AP 模式：SSID `PowerNode-XXXXXX`（MAC 后 3 字节），固定 WPA2 密码默认 `LubanCatPowerAP`。
-2. 手机/电脑连接 AP 后，强制门户跳转 `http://192.168.4.1/manage`；本地管理页另需独立设备管理员密码，默认 `LubanCatPowerAdmin`。两个固定密码可通过编译宏 `POWER_NODE_AP_PASSWORD` / `POWER_NODE_ADMIN_PASSWORD` 覆盖，不因连上 AP 直接获得配置权限。
-3. 管理员登录后填写：Wi-Fi SSID/密码（2.4GHz）、中心服务 HTTP origin、Enrollment Token ID/Token、节点名称、允许来源 CIDR、通道 JSON。节点普通 Token 与 Force Token 不再手工填写。
+1. 首次启动或 NVS 无 Wi-Fi 配置时进入开放 AP 模式：SSID `PowerNode-XXXXXX`（MAC 后 3 字节），默认不设置密码。
+2. 手机/电脑连接 AP 后，强制门户跳转 `http://192.168.4.1/manage`；本地管理页另需独立设备管理员密码，默认 `admin`，可通过编译宏 `POWER_NODE_ADMIN_PASSWORD` 覆盖，不因连上 AP 直接获得配置权限。
+3. 管理员登录后，可在本地管理页点击“扫描附近 2.4GHz Wi-Fi”，通过 `GET /manage/wifi-scan` 获取附近网络并点击 SSID 自动填入表单（仍可手动输入，密码需手动填写）；随后填写：Wi-Fi SSID/密码（2.4GHz）、中心服务 HTTP origin、Enrollment Token ID/Token、节点名称、允许来源 CIDR、通道 JSON。节点普通 Token 与 Force Token 不再手工填写。
 4. 保存到独立 NVS，约 1.5 秒后重启并连接 Wi-Fi；新配置失败时保留/回退旧正式配置。连续失败 60 秒会临时打开配网 AP。
 5. 节点经 SNTP 或管理端 `/api/v1/time` 校时后，用 Enrollment Token 签名调用 `POST /api/v1/nodes/enroll`；管理端按 MAC 幂等创建节点并返回独立的 `node_id`、普通 Token、Force Token 与心跳间隔，节点写入 NVS 并清除 Enrollment Token。无需手工创建大量节点或抄写 Token。
 6. STA 连网后提供 mDNS 本地管理入口 `http://powernode-xxxxxx.local/manage`（也可用节点 IP 的 `/manage`）。节点随后周期签名调用 `/api/v1/nodes/announce` 上报 IP、MAC、RSSI、固件版本、端口与通道状态。
@@ -1108,7 +1108,7 @@ canonical = METHOD + "\n" + PATH + "\n" + timestamp_ms + "\n" + nonce + "\n" + h
 | `partitions.bin` | `0x8000` | 分区表 |
 | `boot_app0.bin` | `0xE000` | Arduino OTA 启动选择数据（首次刷写需要） |
 | `powernode.bin` | `0x10000` | 应用固件 |
-| `powernode-c3-4mb-2.0.0.bin` | `0x0` | 合并镜像，**仅首次刷写**（会覆盖 NVS，清空配网） |
+| `powernode-c3-4mb-2.0.2.bin` | `0x0` | 合并镜像，**仅首次刷写**（会覆盖 NVS，清空配网） |
 | `manifest.json` | — | 版本、角色偏移、SHA-256、大小、构建时间与 `ota_supported: true` |
 
 升级时只刷 `powernode.bin` 到 `0x10000`，不要刷合并镜像，否则会清掉配网与 Token。
@@ -1199,7 +1199,7 @@ python3 -m esptool --chip esp32c3 --port /dev/ttyACM0 --baud 460800 \
 python3 -m esptool --chip esp32c3 --port /dev/ttyACM0 --baud 460800 \
   --before default-reset --after hard-reset \
   write-flash --flash-mode dio --flash-freq 80m --flash-size 4MB \
-  0x0 dist/powernode-c3-4mb-2.0.0.bin
+  0x0 dist/powernode-c3-4mb-2.0.2.bin
 ```
 
 生成合并镜像：
@@ -1207,7 +1207,7 @@ python3 -m esptool --chip esp32c3 --port /dev/ttyACM0 --baud 460800 \
 ```bash
 python3 -m esptool --chip esp32c3 merge-bin \
   --flash-mode dio --flash-freq 80m --flash-size 4MB \
-  -o dist/powernode-c3-4mb-2.0.0.bin \
+  -o dist/powernode-c3-4mb-2.0.2.bin \
   0x0 dist/bootloader.bin \
   0x8000 dist/partitions.bin \
   0xE000 dist/boot_app0.bin \
@@ -1235,7 +1235,7 @@ python3 -m esptool --chip esp32c3 --port /dev/ttyACM0 erase-flash
 
 1. 刷写合并镜像 → 重启。
 2. LED 快闪，出现 AP `PowerNode-XXXXXX`。
-3. 使用固定 AP 密码连接，打开强制门户 `http://192.168.4.1/manage`，先输入独立设备管理员密码登录。
+3. 连接开放 AP（无密码），打开强制门户 `http://192.168.4.1/manage`，先输入设备管理员密码登录（默认 `admin`）。
 4. 管理员先在管理端“节点管理 → 自动注册”创建 Enrollment Token；在节点本地页填写 Wi-Fi、服务地址、Enrollment Token ID/Token、名称、来源 CIDR 与通道 JSON（不再手工填写 Node/Force Token）。
 5. 保存重启，节点连接 Wi-Fi、校时并自动注册，随后在节点列表出现并开始心跳；mDNS 管理入口为 `http://powernode-xxxxxx.local/manage`。
 6. 浏览器/curl 验证：
@@ -1424,7 +1424,9 @@ sudo powerd init
 sudo POWERD_ADMIN_USERNAME=admin POWERD_ADMIN_PASSWORD='...' powerd serve
 ```
 
-`powerd serve` 仅在 users 表为空时使用 `POWERD_ADMIN_*` 创建首个管理员，之后应移除这两项并重启。部署脚本 `deploy/install.sh` 会自动区分 systemd 与 Buildroot/BusyBox init；RV1106 首次启动默认监听 `0.0.0.0:18080`（避开板端已被 one-kvm 占用的 8080），随机初始管理员密码只写入 root-only 文件 `/root/powerd-admin-password.txt`，服务启动成功后 init 会从 `/etc/powerd/powerd.env` 移除 bootstrap 密码。
+`powerd serve` 仅在 users 表为空时使用 `POWERD_ADMIN_*` 创建首个管理员，之后应移除这两项并重启。部署脚本 `deploy/install.sh` 会自动区分 systemd 与 Buildroot/BusyBox init；RV1106 首次启动默认监听 `0.0.0.0:80`，随机初始管理员密码只写入 root-only 文件 `/root/powerd-admin-password.txt`，服务启动成功后 init 会从 `/etc/powerd/powerd.env` 移除 bootstrap 密码。
+
+服务端内嵌 mDNS responder，不依赖 Avahi：默认 `POWERD_MDNS_ENABLED=true`（非 loopback 监听时）、`POWERD_MDNS_HOSTNAME=powerd`，发布 `_http._tcp.local.` 服务、`powerd.local` 主机记录与 TXT `service=powerd&path=/&version=<version>`。`POWERD_MDNS_PORT` 省略时使用 `POWERD_BIND` 的实际监听端口，端口为 80 时对外 URL 省略 `:80`，最终地址为 `http://powerd.local`，监听 18080 时为 `http://powerd.local:18080`。lib 的 automatic address discovery 会在 DHCP/网卡地址变化时更新 A/AAAA 记录，因此局域网客户端无需跟踪板端 IP。mDNS 启动失败记录 warning 但不阻断 HTTP 服务；受限网络（AP 隔离、跨 VLAN）或 HTTPS 反向代理模式应关闭 mDNS。systemd 通过 `CAP_NET_BIND_SERVICE` 允许 `powerd` 绑定 80；Buildroot init 在启动期间临时降低 `net.ipv4.ip_unprivileged_port_start`，确认监听后恢复。
 
 权限：`gpio` 组 + udev 规则（`/dev/gpiochip*` 0660 root:gpio）；串口用户加入 `dialout`。若不用 systemd 的 `DeviceAllow`，确保 `powerd` 用户对设备文件有读写权限。
 

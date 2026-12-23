@@ -42,10 +42,7 @@ impl UpdateConfig {
             base_url: base_url.trim_end_matches('/').to_string(),
             asset,
             checksum_asset,
-            health_url: env_or(
-                "POWERD_UPDATE_HEALTH_URL",
-                "http://127.0.0.1:18080/api/v1/health",
-            ),
+            health_url: env_or("POWERD_UPDATE_HEALTH_URL", "http://127.0.0.1/api/v1/health"),
             auto_update: env_bool("POWERD_AUTO_UPDATE", false)?,
             interval: Duration::from_secs(env_u64("POWERD_UPDATE_INTERVAL_SECS", 86_400, 60)?),
             initial_delay: Duration::from_secs(env_u64(

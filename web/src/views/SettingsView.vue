@@ -223,7 +223,7 @@ onMounted(() => {
             <span>服务公网地址（可选）</span>
             <n-input
               v-model:value="serverPublicUrl"
-              placeholder="例如 https://power.example.com"
+              placeholder="例如 http://powerd.local 或 https://power.example.com"
             />
           </label>
         </div>

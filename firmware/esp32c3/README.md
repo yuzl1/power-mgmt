@@ -2,7 +2,7 @@
 
 目标板：**ESP32-C3 Super Mini（4MB Flash）**  
 构建环境：PlatformIO `espressif32@6.9.0`、Arduino-ESP32 `2.0.17`、ArduinoJson `7.x`  
-当前固件版本：`2.0.0`
+当前固件版本：`2.0.2`
 
 节点只负责可靠执行底层继电器动作与返回硬件状态，不判断目标电脑的操作系统是否可用。
 
@@ -48,8 +48,9 @@
 ## 2. 固件架构
 
 - 首次启动或 NVS 无有效 Wi-Fi 时进入 AP 配网模式，提供强制门户；已配网设备可由 GPIO9 短按或串口 CLI 临时进入配网 AP，不清除原配置。
-- 配网 AP 为 `PowerNode-XXXXXX`（MAC 后 3 字节），固定 WPA2 密码默认 `LubanCatPowerAP`；本地管理页 `/manage` 另需独立设备管理员密码，默认 `LubanCatPowerAdmin`。两个密码都可通过 PlatformIO `build_flags` 中的 `POWER_NODE_AP_PASSWORD` / `POWER_NODE_ADMIN_PASSWORD` 编译宏覆盖，不写入日志、不回显、不会因为连上 AP 就获得管理权限。
+- 配网 AP 为 `PowerNode-XXXXXX`（MAC 后 3 字节），默认开放且不设置密码；本地管理页 `/manage` 另需独立设备管理员密码，默认 `admin`。管理员密码可通过 PlatformIO `build_flags` 中的 `POWER_NODE_ADMIN_PASSWORD` 编译宏覆盖，不写入日志、不回显、不会因为连上 AP 就获得管理权限。
 - STA 连网后启动 mDNS：`http://powernode-xxxxxx.local/manage`，同时也可以访问设备 IP 的 `/manage`；AP 模式下强制门户跳到 `http://192.168.4.1/manage`。
+- 本地管理页支持扫描附近 2.4GHz Wi-Fi：显示 SSID、RSSI、信道和加密类型，点击 SSID 自动填入表单并聚焦密码框，仍可手动输入；扫描通过管理员会话调用 `GET /manage/wifi-scan`，在 AP+STA 模式下保持配网 AP 可用。
 - GPIO9 短按 50ms–2s 临时打开 5 分钟配网 AP（保留原配置，超时或点击退出恢复原 Wi-Fi）；连接失败 60 秒后也会临时开启临时 AP。长按 5 秒释放继电器、清空 NVS 并重启。
 - 串口 CLI（115200）：`help`、`status`、`portal`、`reconnect`、`wifi-reset`（仅清 Wi-Fi、保留节点身份/Token）、`factory-reset`（清 NVS）；不输出任何密码或 Token。
 - 配置以二进制双槽 `cfg_a` / `cfg_b` 加 `cfg_active` 保存在 NVS，带 magic、格式版本和 CRC32；单槽损坏时可回退到另一槽。
@@ -114,15 +115,15 @@ build_flags =
 | `partitions.bin` | `0x8000` | 分区表 |
 | `boot_app0.bin` | `0xE000` | Arduino OTA 启动选择数据 |
 | `powernode.bin` | `0x10000` | 应用固件 |
-| `powernode-c3-4mb-2.0.0.bin` | `0x0` | 合并镜像，约 1.03MB；仅首次刷写 |
+| `powernode-c3-4mb-2.0.2.bin` | `0x0` | 合并镜像，约 1.04MB；仅首次刷写 |
 | `manifest.json` | — | 角色、偏移、大小、SHA-256、版本、构建时间与 `ota_supported` |
 
 精确大小与 SHA-256 以 `dist/manifest.json` 为准。当前 `manifest.json` 的 `ota_supported` 为 `true`。
 
-当前 2.0.0 真实构建记录（Flash 73.6%）：
+当前 2.0.2 真实构建记录（Flash 74.4%）：
 
-- 应用 `powernode.bin`：1,012,656 bytes。
-- 合并镜像 `powernode-c3-4mb-2.0.0.bin`：1,078,192 bytes。
+- 应用 `powernode.bin`：1,024,608 bytes。
+- 合并镜像 `powernode-c3-4mb-2.0.2.bin`：1,090,144 bytes。
 
 ## 4. 分区表
 
@@ -169,7 +170,7 @@ cd firmware/esp32c3
 python3 -m esptool --chip esp32c3 --port /dev/ttyACM0 --baud 460800 \
   --before default-reset --after hard-reset \
   write-flash --flash-mode dio --flash-freq 80m --flash-size 4MB \
-  0x0 dist/powernode-c3-4mb-2.0.0.bin
+  0x0 dist/powernode-c3-4mb-2.0.2.bin
 ```
 
 分项刷写（首次安装或需要重建分区表时）：
@@ -204,7 +205,7 @@ python3 -m esptool --chip esp32c3 --port /dev/ttyACM0 erase-flash
 ```bash
 python3 -m esptool --chip esp32c3 merge-bin \
   --flash-mode dio --flash-freq 80m --flash-size 4MB \
-  -o dist/powernode-c3-4mb-2.0.0.bin \
+  -o dist/powernode-c3-4mb-2.0.2.bin \
   0x0 dist/bootloader.bin \
   0x8000 dist/partitions.bin \
   0xE000 dist/boot_app0.bin \
@@ -216,10 +217,10 @@ python3 -m esptool --chip esp32c3 merge-bin \
 ## 6. 首次配网
 
 1. 先在管理端“节点管理 → 自动注册”创建一个 Enrollment Token（设置名称、有效期、最大使用次数、来源 CIDR）；ID 与 Token 只在创建时显示一次，妥善保存，勿写入公开仓库。
-2. 刷写并重启节点。未配置时 LED 快闪，启动 AP `PowerNode-XXXXXX`；手机/电脑连接该 AP（固定 WPA2 密码 `LubanCatPowerAP`），强制门户会跳到 `http://192.168.4.1/manage`。
-3. 在本地管理页输入设备管理员密码（固定默认 `LubanCatPowerAdmin`，不是 AP 密码），进入首次配网表单并填写：
-   - Wi-Fi SSID / 密码（仅 2.4GHz；开放网络密码可留空）。
-   - 中心服务地址（仅 HTTP origin，如 `http://192.168.1.10:18080`，不带路径）。
+2. 刷写并重启节点。未配置时 LED 快闪，启动开放 AP `PowerNode-XXXXXX`（无密码）；手机/电脑连接该 AP，强制门户会跳到 `http://192.168.4.1/manage`。
+3. 在本地管理页输入设备管理员密码（默认 `admin`），进入首次配网表单并填写：
+   - Wi-Fi SSID / 密码（仅 2.4GHz；可点击“扫描附近 2.4GHz Wi-Fi”后在结果中点击 SSID 自动填入，密码仍需手动输入，也支持手动填写；开放网络密码可留空）。
+   - 中心服务地址（仅 HTTP origin，默认已填 `http://powerd.local`；也可填写 `http://<管理端IP>:<端口>`，不带路径）。
    - Enrollment Token ID 与 Enrollment Token。
    - 节点名称（留空时使用 `PowerNode-XXXXXX`）、允许来源 IPv4 CIDR、继电器通道 JSON。
 4. 保存后配置写入 NVS，约 1.5 秒后自动重启并连接 Wi-Fi。
@@ -232,7 +233,7 @@ python3 -m esptool --chip esp32c3 merge-bin \
    - 串口 115200 CLI：`portal` 开临时 AP，`reconnect` 恢复 Wi-Fi，`wifi-reset` 只清 Wi-Fi 并保留节点身份/Token，`factory-reset` 清空全部 NVS。
    - 长按 GPIO9 5 秒：释放全部继电器、清空 NVS 并重启。
 
-节点签名请求依赖正确时间；未校时返回 `503 CLOCK_NOT_SYNCED`。节点应能访问管理端 `server_url` 与 `http://<server>:18080/api/v1/time`。
+节点签名请求依赖正确时间；未校时返回 `503 CLOCK_NOT_SYNCED`。节点应能访问管理端 `server_url` 与 `<server_url>/api/v1/time`（管理端默认 `http://powerd.local`）。
 
 ### 6.1 管理端远程改 Wi-Fi
 
@@ -272,6 +273,7 @@ python3 -m esptool --chip esp32c3 merge-bin \
 |---|---|---|
 | GET/POST | `/manage`、`/manage/login`、`/manage/logout` | 管理页与管理员登录 |
 | GET | `/manage/status` | 读取本地状态 |
+| GET | `/manage/wifi-scan` | 扫描附近 2.4GHz Wi-Fi（需管理员会话） |
 | POST | `/manage/config` | 首次配网或保存候选 Wi-Fi |
 | POST | `/manage/wifi-reset` | 清除 Wi-Fi、保留节点身份 |
 | POST | `/manage/portal/exit` | 退出临时 AP 并恢复 Wi-Fi |
@@ -309,7 +311,7 @@ signature = hmac_sha256(token, canonical)
   "ok": true,
   "node_id": "pc-desk-1",
   "name": "书房台式机节点",
-  "firmware": "2.0.0",
+  "firmware": "2.0.2",
   "ip": "192.168.1.42",
   "mac": "AA:BB:CC:DD:EE:FF",
   "rssi": -61,
@@ -369,6 +371,6 @@ signature = hmac_sha256(token, canonical)
 
 - 已启用 8s task watchdog、5ms 守护任务、上电 idle、请求限长、HMAC/时间戳/Nonce/request_id 防重放、来源 CIDR、独立 Force Token。
 - NVS 配置通过双槽与 CRC32 降低掉电写入损坏风险。
-- 已实现固定 AP/管理员密码、强制门户、mDNS、串口 CLI、候选 Wi-Fi 回滚、自动注册、心跳、OTA 和远程改 Wi-Fi。
+- 已实现开放配网 AP、独立管理员密码、本地 Wi-Fi 扫描与点选自动填入 SSID、强制门户、mDNS、串口 CLI、候选 Wi-Fi 回滚、自动注册、心跳、OTA 和远程改 Wi-Fi。
 - 尚未实现节点 HTTPS 服务端、POWER LED 光耦探测；OTA 启动确认/自动回滚需要在真实 ESP32-C3 上进一步验证。
-- 固定密码位于公开源码默认值中，适合可信实验环境；生产使用前应通过编译宏更改或为设备单独构建。AP 密码与管理员密码必须不同。
+- 配网 AP 默认无密码，管理员默认密码 `admin` 位于公开源码中，仅适合可信实验环境；生产使用前应通过编译宏更改管理员密码或为设备单独构建。

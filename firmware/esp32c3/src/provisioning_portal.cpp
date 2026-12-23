@@ -6,6 +6,10 @@
 
 #include <ArduinoJson.h>
 #include <WiFi.h>
+#include <esp_task_wdt.h>
+
+#include <algorithm>
+#include <vector>
 
 namespace powernode {
 
@@ -13,6 +17,40 @@ namespace {
 
 constexpr uint8_t kMaxFailedLogins = 5;
 constexpr uint32_t kLoginLockoutMs = 60000;
+constexpr size_t kMaxWifiScanResults = 20;
+constexpr uint32_t kWifiScanMaxMsPerChannel = 120;
+
+struct ScannedWifi {
+  String ssid;
+  int32_t rssi = 0;
+  uint8_t channel = 0;
+  wifi_auth_mode_t auth = WIFI_AUTH_OPEN;
+};
+
+const char* wifiAuthLabel(wifi_auth_mode_t auth) {
+  switch (auth) {
+    case WIFI_AUTH_OPEN:
+      return "open";
+    case WIFI_AUTH_WEP:
+      return "WEP";
+    case WIFI_AUTH_WPA_PSK:
+      return "WPA";
+    case WIFI_AUTH_WPA2_PSK:
+      return "WPA2";
+    case WIFI_AUTH_WPA_WPA2_PSK:
+      return "WPA/WPA2";
+    case WIFI_AUTH_WPA2_ENTERPRISE:
+      return "WPA2-Enterprise";
+    case WIFI_AUTH_WPA3_PSK:
+      return "WPA3";
+    case WIFI_AUTH_WPA2_WPA3_PSK:
+      return "WPA2/WPA3";
+    case WIFI_AUTH_WAPI_PSK:
+      return "WAPI";
+    default:
+      return "secured";
+  }
+}
 
 bool constantTimeEqual(const String& left, const String& right) {
   if (left.length() != right.length()) {
@@ -82,7 +120,9 @@ bool ProvisioningPortal::attach(WebServer& server,
     lastSsid_ = "";
   }
   lastName_ = existing_->nodeName.isEmpty() ? "PowerNode" : existing_->nodeName;
-  lastServerUrl_ = existing_->serverUrl;
+  lastServerUrl_ = existing_->serverUrl.isEmpty()
+                       ? String(kDefaultServerUrl)
+                       : existing_->serverUrl;
   lastEnrollmentTokenId_ = existing_->enrollmentTokenId;
   lastCidrs_ = "";
   for (size_t i = 0; i < existing_->allowCidrs.size(); ++i) {
@@ -101,6 +141,8 @@ bool ProvisioningPortal::attach(WebServer& server,
   server_->on("/manage/logout", HTTP_POST, [this]() { handleLogout(); });
   server_->on(
       "/manage/status", HTTP_GET, [this]() { handleManageStatus(); });
+  server_->on(
+      "/manage/wifi-scan", HTTP_GET, [this]() { handleWifiScan(); });
   server_->on(
       "/manage/config", HTTP_POST, [this]() { handleManageConfig(); });
   server_->on(
@@ -121,11 +163,7 @@ bool ProvisioningPortal::startAccessPoint(String& error) {
   WiFi.persistent(false);
   WiFi.mode(WIFI_AP);
   WiFi.setSleep(false);
-  if (!WiFi.softAP(apSsid_.c_str(),
-                   POWER_NODE_AP_PASSWORD,
-                   1,
-                   false,
-                   4)) {
+  if (!WiFi.softAP(apSsid_.c_str(), nullptr, 1, false, 4)) {
     error = "failed to start provisioning access point";
     return false;
   }
@@ -217,7 +255,7 @@ void ProvisioningPortal::sendHtml(int status, const String& page) {
   server_->sendHeader("Referrer-Policy", "no-referrer");
   server_->sendHeader(
       "Content-Security-Policy",
-      "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'");
+      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'");
   server_->send(status, "text/html; charset=utf-8", page);
 }
 
@@ -297,7 +335,9 @@ void ProvisioningPortal::handleManageStatus() {
   document["has_wifi"] = existing_->hasWifi();
   document["node_name"] = existing_->nodeName;
   document["node_id"] = existing_->isEnrolled() ? existing_->nodeId : "";
-  document["server_url"] = existing_->serverUrl;
+  document["server_url"] = existing_->serverUrl.isEmpty()
+                               ? String(kDefaultServerUrl)
+                               : existing_->serverUrl;
   document["wifi_ssid"] = existing_->wifiSsid;
   document["ip"] =
       portalActive_ ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
@@ -325,6 +365,90 @@ void ProvisioningPortal::handleManageStatus() {
   String payload;
   serializeJson(document, payload);
   server_->sendHeader("Cache-Control", "no-store");
+  server_->send(200, "application/json", payload);
+}
+
+void ProvisioningPortal::handleWifiScan() {
+  if (!authorized()) {
+    server_->sendHeader("Cache-Control", "no-store");
+    server_->sendHeader("X-Content-Type-Options", "nosniff");
+    server_->send(
+        401,
+        "application/json",
+        "{\"ok\":false,\"error\":\"unauthorized\"}");
+    return;
+  }
+
+  esp_task_wdt_reset();
+  WiFi.scanDelete();
+  const int16_t scanCount =
+      WiFi.scanNetworks(false, false, false, kWifiScanMaxMsPerChannel);
+  esp_task_wdt_reset();
+
+  std::vector<ScannedWifi> networks;
+  if (scanCount > 0) {
+    const int16_t usableCount = scanCount > 255 ? 255 : scanCount;
+    networks.reserve(static_cast<size_t>(usableCount));
+    for (int16_t i = 0; i < usableCount; ++i) {
+      const uint8_t index = static_cast<uint8_t>(i);
+      const String ssid = WiFi.SSID(index);
+      if (ssid.isEmpty()) {
+        continue;
+      }
+      const int32_t rssi = WiFi.RSSI(index);
+      const uint8_t channel =
+          static_cast<uint8_t>(WiFi.channel(index));
+      const wifi_auth_mode_t auth = WiFi.encryptionType(index);
+      bool merged = false;
+      for (ScannedWifi& existing : networks) {
+        if (existing.ssid == ssid) {
+          if (rssi > existing.rssi) {
+            existing.rssi = rssi;
+            existing.channel = channel;
+            existing.auth = auth;
+          }
+          merged = true;
+          break;
+        }
+      }
+      if (!merged) {
+        ScannedWifi item;
+        item.ssid = ssid;
+        item.rssi = rssi;
+        item.channel = channel;
+        item.auth = auth;
+        networks.push_back(item);
+      }
+    }
+  }
+  WiFi.scanDelete();
+
+  std::sort(networks.begin(),
+            networks.end(),
+            [](const ScannedWifi& left, const ScannedWifi& right) {
+              return left.rssi > right.rssi;
+            });
+  const bool truncated = networks.size() > kMaxWifiScanResults;
+  if (truncated) {
+    networks.resize(kMaxWifiScanResults);
+  }
+
+  JsonDocument document;
+  document["ok"] = true;
+  document["truncated"] = truncated;
+  JsonArray results = document["networks"].to<JsonArray>();
+  for (const ScannedWifi& network : networks) {
+    JsonObject item = results.add<JsonObject>();
+    item["ssid"] = network.ssid;
+    item["rssi"] = network.rssi;
+    item["channel"] = network.channel;
+    item["secure"] = network.auth != WIFI_AUTH_OPEN;
+    item["auth"] = wifiAuthLabel(network.auth);
+  }
+  String payload;
+  serializeJson(document, payload);
+  server_->sendHeader("Cache-Control", "no-store");
+  server_->sendHeader("X-Content-Type-Options", "nosniff");
   server_->send(200, "application/json", payload);
 }
 
@@ -547,7 +671,7 @@ String ProvisioningPortal::renderLogin(const String& error, int status) {
   page += F("code{background:#1e293b;padding:2px 6px;border-radius:5px}</style></head><body><main>");
   page += F("<span class=\"badge\">本地设备管理</span><h1>");
   page += htmlEscape(apSsid_);
-  page += F("</h1><p class=\"muted\">连接到设备 AP 并不等于拥有修改权限。请输入编译时设置的设备管理员密码。无线 AP 密码与管理员密码相互独立。</p>");
+  page += F("</h1><p class=\"muted\">连接到设备 AP 并不等于拥有修改权限。请输入设备管理员密码。无线 AP 默认不设密码。</p>");
   if (!error.isEmpty()) {
     page += F("<div class=\"err\">");
     page += htmlEscape(error);
@@ -567,7 +691,7 @@ String ProvisioningPortal::renderManage(const String& error, int status) {
   const bool enrolled = existing_ != nullptr && existing_->isEnrolled();
   const bool hasWifi = existing_ != nullptr && existing_->hasWifi();
   String page;
-  page.reserve(enrolled ? 9000 : 14000);
+  page.reserve(enrolled ? 14000 : 19000);
   page += F("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">");
   page += F("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
   page += F("<title>PowerNode 本地管理</title><style>");
@@ -576,7 +700,8 @@ String ProvisioningPortal::renderManage(const String& error, int status) {
   page += F("h1{font-size:23px;margin:0 0 8px}h2{font-size:17px;margin:0 0 12px}.muted{color:#9fb0c8;line-height:1.6;font-size:14px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}");
   page += F(".metric{background:#0a1525;border:1px solid #1d324e;border-radius:11px;padding:12px}.label{font-size:11px;color:#8aa0bb;text-transform:uppercase;letter-spacing:.06em}.value{margin-top:5px;font-weight:700;word-break:break-word}");
   page += F("label{display:flex;flex-direction:column;gap:6px;font-size:13px;color:#cbd5e1;font-weight:650}.full{grid-column:1/-1}input,textarea{width:100%;font:inherit;font-weight:400;border-radius:9px;border:1px solid #355071;background:#0a1525;color:#f8fafc;padding:10px 12px}");
-  page += F("textarea{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.5;min-height:240px}button{border:0;border-radius:10px;padding:11px 16px;background:#14b8a6;color:#042f2e;font:inherit;font-weight:800;cursor:pointer}button.secondary{background:#263b58;color:#e2e8f0}button.danger{background:#7f1d1d;color:#fee2e2}.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}.err{background:#3b1720;border:1px solid #7f1d1d;color:#fecaca;padding:11px;border-radius:9px;margin-bottom:12px}.ok{background:#0d2f2c;border:1px solid #115e59;color:#99f6e4;padding:11px;border-radius:9px;margin-bottom:12px}.warn{background:#2f220f;border:1px solid #854d0e;color:#fde68a;padding:12px;border-radius:10px;line-height:1.55;font-size:13px}.pill{display:inline-block;background:#123047;color:#7dd3fc;border-radius:999px;padding:4px 9px;font-size:12px;margin-right:6px}code{font-size:12px;background:#1e293b;padding:2px 5px;border-radius:5px}@media(max-width:680px){.grid{grid-template-columns:1fr}}");
+  page += F("textarea{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.5;min-height:240px}button{border:0;border-radius:10px;padding:11px 16px;background:#14b8a6;color:#042f2e;font:inherit;font-weight:800;cursor:pointer}button.secondary{background:#263b58;color:#e2e8f0}button.danger{background:#7f1d1d;color:#fee2e2}button:disabled{opacity:.65;cursor:wait}.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}.err{background:#3b1720;border:1px solid #7f1d1d;color:#fecaca;padding:11px;border-radius:9px;margin-bottom:12px}.ok{background:#0d2f2c;border:1px solid #115e59;color:#99f6e4;padding:11px;border-radius:9px;margin-bottom:12px}.warn{background:#2f220f;border:1px solid #854d0e;color:#fde68a;padding:12px;border-radius:10px;line-height:1.55;font-size:13px}.pill{display:inline-block;background:#123047;color:#7dd3fc;border-radius:999px;padding:4px 9px;font-size:12px;margin-right:6px}code{font-size:12px;background:#1e293b;padding:2px 5px;border-radius:5px}");
+  page += F(".wifi-scan{margin:14px 0 4px;padding:14px;border:1px solid #1d324e;border-radius:12px;background:#0a1525}.wifi-scan-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}.wifi-scan h3{font-size:15px;margin:0 0 4px}.wifi-scan p{margin:0}.scan-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:10px}.scan-item{display:flex;flex-direction:column;align-items:flex-start;gap:4px;text-align:left;background:#10233a;border:1px solid #29415f;color:#e2e8f0;padding:10px 12px;font-weight:600;margin:0}.scan-item:hover,.scan-item:focus{border-color:#14b8a6;background:#123047;outline:none}.scan-item.selected{border-color:#14b8a6;background:#0d2f2c}.scan-ssid{word-break:break-all;font-size:14px}.scan-meta{font-size:11px;color:#9fb0c8;font-weight:400}.scan-status{margin-top:10px;min-height:22px}@media(max-width:680px){.grid,.scan-list{grid-template-columns:1fr}}");
   page += F("</style></head><body><main><div class=\"card\"><h1>");
   page += htmlEscape(apSsid_);
   page += F(" 本地管理</h1><p class=\"muted\"><span class=\"pill\">固件 ");
@@ -606,7 +731,7 @@ String ProvisioningPortal::renderManage(const String& error, int status) {
   page += enrolled ? "已注册" : "等待首次自动注册";
   page += F("</div></div><div class=\"metric\"><div class=\"label\">服务端</div><div class=\"value\">");
   page += existing_->serverUrl.isEmpty()
-              ? "未配置"
+              ? htmlEscape(kDefaultServerUrl)
               : htmlEscape(existing_->serverUrl);
   page += F("</div></div></div>");
   if (enrolled) {
@@ -620,6 +745,7 @@ String ProvisioningPortal::renderManage(const String& error, int status) {
   page += enrolled ? "修改 Wi-Fi" : "首次配网与自动注册";
   page += F("</h2>");
   page += F("<div class=\"warn\"><strong>接线安全：</strong>ESP32-C3 GPIO 仅支持 3.3V 逻辑且不耐 5V。禁止给 GPIO 输入 5V，禁止用 GPIO 直接驱动 5V 线圈。继电器必须是光耦隔离、无源干接点 COM/NO/NC；禁止向电脑电源键或主板 F_PANEL 注入电压，禁止与主板强制共地。仅在继电器模块明确支持 3.3V 触发时直连，否则必须增加 NPN/MOS 驱动并在通道 JSON 中标记。</div>");
+  page += F("<div class=\"wifi-scan\"><div class=\"wifi-scan-head\"><div><h3>扫描附近 Wi-Fi</h3><p class=\"muted\">ESP32-C3 仅支持 2.4GHz；点击任意 SSID 会自动填入下面的表单，密码仍需手动输入。</p></div><button type=\"button\" id=\"wifi-scan-btn\" class=\"secondary\">扫描附近 2.4GHz Wi-Fi</button></div><div id=\"wifi-scan-status\" class=\"muted scan-status\" aria-live=\"polite\"></div><div id=\"wifi-scan-list\" class=\"scan-list\"></div></div>");
 
   if (enrolled) {
     page += F("<p class=\"muted\">");
@@ -643,9 +769,11 @@ String ProvisioningPortal::renderManage(const String& error, int status) {
     page += F("<label class=\"full\">Wi-Fi SSID（仅支持 2.4GHz）<input name=\"wifi_ssid\" required maxlength=\"32\" autocomplete=\"off\" value=\"");
     page += htmlEscape(lastSsid_);
     page += F("\"></label><label class=\"full\">Wi-Fi 密码（开放网络可留空；WPA 至少 8 位，不落日志、不回显）<input name=\"wifi_password\" type=\"password\" maxlength=\"64\" autocomplete=\"new-password\"></label>");
-    page += F("<label class=\"full\">中心服务地址（仅 HTTP origin，不带路径）<input name=\"server_url\" required maxlength=\"200\" placeholder=\"http://192.168.1.10:18080\" value=\"");
+    page += F("<label class=\"full\">中心服务地址（仅 HTTP origin，不带路径）<input name=\"server_url\" required maxlength=\"200\" placeholder=\"");
+    page += htmlEscape(kDefaultServerUrl);
+    page += F("\" value=\"");
     page += htmlEscape(lastServerUrl_.isEmpty()
-                           ? String("http://192.168.1.10:18080")
+                           ? String(kDefaultServerUrl)
                            : lastServerUrl_);
     page += F("\"></label><label>Enrollment Token ID<input name=\"enrollment_token_id\" required maxlength=\"64\" autocomplete=\"off\" value=\"");
     page += htmlEscape(lastEnrollmentTokenId_);
@@ -664,6 +792,113 @@ String ProvisioningPortal::renderManage(const String& error, int status) {
     page += F("<div class=\"card\"><h2>恢复原网络</h2><p class=\"muted\">本次配网 AP 是临时开启，不会清除原配置。可以等待超时自动退出，或立即恢复原 Wi-Fi。</p><form method=\"post\" action=\"/manage/portal/exit\"><button class=\"secondary\" type=\"submit\">退出配网 AP 并恢复 Wi-Fi</button></form></div>");
   }
   page += F("<div class=\"card\"><h2>恢复与会话</h2><p class=\"muted\">GPIO9 短按 50ms～2s：临时开启配网 AP，不清除配置；长按 5s：释放全部继电器、清除 NVS 并重启。串口 CLI（115200）支持 <code>help</code>、<code>status</code>、<code>portal</code>、<code>reconnect</code>、<code>wifi-reset</code>、<code>factory-reset</code>，且不会输出任何密码或 Token。</p><form method=\"post\" action=\"/manage/logout\"><button class=\"secondary\" type=\"submit\">退出管理员会话</button></form></div>");
+  page += F(R"HTML(<script>
+(function () {
+  var button = document.getElementById('wifi-scan-btn');
+  var status = document.getElementById('wifi-scan-status');
+  var list = document.getElementById('wifi-scan-list');
+  var ssidInput = document.querySelector('input[name="wifi_ssid"]');
+  var passwordInput = document.querySelector('input[name="wifi_password"]');
+  if (!button || !status || !list) return;
+
+  function setStatus(text) {
+    status.textContent = text;
+  }
+
+  function clearSelection() {
+    var items = list.querySelectorAll('.scan-item');
+    for (var i = 0; i < items.length; i++) {
+      items[i].classList.remove('selected');
+      items[i].setAttribute('aria-pressed', 'false');
+    }
+  }
+
+  function selectNetwork(item, network) {
+    if (!ssidInput) return;
+    ssidInput.value = network.ssid;
+    ssidInput.dispatchEvent(new Event('input', { bubbles: true }));
+    if (passwordInput) passwordInput.focus();
+    clearSelection();
+    item.classList.add('selected');
+    item.setAttribute('aria-pressed', 'true');
+    setStatus(network.secure
+      ? '已填入 SSID：' + network.ssid + '，请输入密码后保存。'
+      : '已填入 SSID：' + network.ssid + '（开放网络，密码可留空）。');
+  }
+
+  function renderNetworks(networks, truncated) {
+    list.textContent = '';
+    if (!networks.length) {
+      setStatus('未发现 2.4GHz Wi-Fi，可重试或手动输入 SSID。');
+      return;
+    }
+    setStatus('发现 ' + networks.length + ' 个 2.4GHz 网络，点击 SSID 自动填入' +
+      (truncated ? '（仅显示信号最强的 ' + networks.length + ' 个）' : '') + '。');
+    networks.forEach(function (network) {
+      var item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'scan-item';
+      item.setAttribute('aria-pressed', 'false');
+      var ssid = document.createElement('span');
+      ssid.className = 'scan-ssid';
+      ssid.textContent = network.ssid;
+      var meta = document.createElement('span');
+      meta.className = 'scan-meta';
+      meta.textContent = network.rssi + ' dBm · CH ' + network.channel + ' · ' +
+        (network.secure ? (network.auth || '加密') : '开放');
+      item.appendChild(ssid);
+      item.appendChild(meta);
+      item.addEventListener('click', function () {
+        selectNetwork(item, network);
+      });
+      list.appendChild(item);
+    });
+    if (ssidInput && ssidInput.value) {
+      var items = list.querySelectorAll('.scan-item');
+      for (var i = 0; i < items.length; i++) {
+        if (items[i].querySelector('.scan-ssid').textContent === ssidInput.value) {
+          items[i].classList.add('selected');
+          items[i].setAttribute('aria-pressed', 'true');
+          break;
+        }
+      }
+    }
+  }
+
+  function finishScan(label) {
+    button.disabled = false;
+    button.textContent = label;
+  }
+
+  button.addEventListener('click', function () {
+    button.disabled = true;
+    button.textContent = '扫描中…（约 2 秒）';
+    list.textContent = '';
+    setStatus('正在扫描附近 2.4GHz Wi-Fi，请保持设备连接不断开…');
+    fetch('/manage/wifi-scan', { cache: 'no-store' })
+      .then(function (response) {
+        if (response.status === 401) {
+          setStatus('管理会话已过期，请刷新页面后重新登录。');
+          return null;
+        }
+        return response.json().then(function (data) {
+          if (!response.ok || !data.ok) {
+            throw new Error(data && data.error ? data.error : '扫描失败');
+          }
+          return data;
+        });
+      })
+      .then(function (data) {
+        if (data) renderNetworks(data.networks || [], !!data.truncated);
+        finishScan('重新扫描 2.4GHz Wi-Fi');
+      })
+      .catch(function (error) {
+        setStatus('扫描失败：' + (error && error.message ? error.message : '请稍后重试'));
+        finishScan('重新扫描 2.4GHz Wi-Fi');
+      });
+  });
+})();
+</script>)HTML");
   page += F("</main></body></html>");
   return page;
 }
