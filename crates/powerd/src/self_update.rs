@@ -8,11 +8,19 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
+use power_core::node_protocol::now_ms;
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const MAX_VERSION_BYTES: usize = 1024;
 const MAX_UPDATE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_REQUEST_BYTES: u64 = 4096;
+const REQUEST_MAX_AGE_MS: i64 = 300_000;
+const STATUS_FILE: &str = "status.json";
+const REQUEST_FILE: &str = "request.json";
+const LOOP_POLL: Duration = Duration::from_secs(3);
+const STATUS_HEARTBEAT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 struct UpdateConfig {
@@ -25,6 +33,7 @@ struct UpdateConfig {
     initial_delay: Duration,
     bin_path: PathBuf,
     lock_dir: PathBuf,
+    request_dir: PathBuf,
     skip_restart: bool,
     verify_binary: bool,
 }
@@ -55,9 +64,28 @@ impl UpdateConfig {
                 "POWERD_UPDATE_LOCK_DIR",
                 "/var/run/powerd-upgrade.lock",
             )),
+            request_dir: request_dir_from_env(),
             skip_restart: env_bool("POWERD_UPDATE_SKIP_RESTART", false)?,
             verify_binary: env_bool("POWERD_UPDATE_VERIFY_BINARY", true)?,
         })
+    }
+}
+
+/// Directory shared with `powerd serve` for the upgrade request/status files.
+/// It must default to the same path the API derives, otherwise a request from
+/// the web panel would never be seen by this helper.
+fn request_dir_from_env() -> PathBuf {
+    if let Some(dir) = env::var_os("POWERD_UPDATE_REQUEST_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    let database = env::var_os("POWERD_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/powerd/powerd.db"));
+    match database.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("update"),
+        _ => PathBuf::from("/var/lib/powerd/update"),
     }
 }
 
@@ -428,6 +456,360 @@ async fn run_once(client: &Client, config: &UpdateConfig, force: bool) -> Result
     apply_update(client, config, &wanted).await
 }
 
+// ---------------------------------------------------------------------
+// Request/status protocol with `powerd serve`
+// ---------------------------------------------------------------------
+//
+// The web panel runs as the unprivileged `powerd` user and cannot replace the
+// binary or restart the service. It writes a small JSON request into the
+// shared update directory; this root-owned loop validates and executes it and
+// publishes a status file the panel polls.
+
+#[derive(Debug, Deserialize)]
+struct UpdateRequest {
+    id: String,
+    action: String,
+    requested_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct Handling {
+    id: String,
+    action: String,
+    started_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct UpdateResult {
+    id: String,
+    action: String,
+    ok: bool,
+    message: String,
+    finished_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct HelperStatus {
+    updated_at_ms: i64,
+    current_version: String,
+    installed_version: Option<String>,
+    auto_update: bool,
+    interval_secs: u64,
+    last_check_at_ms: Option<i64>,
+    latest_version: Option<String>,
+    handling: Option<Handling>,
+    last_result: Option<UpdateResult>,
+}
+
+fn installed_version(config: &UpdateConfig) -> Option<String> {
+    let output = Command::new(&config.bin_path)
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let version = stdout.split_whitespace().nth(1).map(normalize_version)?;
+    if validate_version(&version).is_ok() {
+        Some(version)
+    } else {
+        None
+    }
+}
+
+fn write_status(config: &UpdateConfig, status: &HelperStatus) -> Result<()> {
+    let dir = &config.request_dir;
+    fs::create_dir_all(dir)
+        .with_context(|| format!("could not create update directory {}", dir.display()))?;
+    let payload = serde_json::to_vec_pretty(status).context("could not encode update status")?;
+    let target = dir.join(STATUS_FILE);
+    let temp = dir.join(format!(".{STATUS_FILE}.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&temp);
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&temp)
+            .with_context(|| format!("could not create {}", temp.display()))?;
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        fs::set_permissions(&temp, fs::Permissions::from_mode(0o644))?;
+        fs::rename(&temp, &target)
+            .with_context(|| format!("could not publish {}", target.display()))?;
+        sync_directory(dir);
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Atomically claim and validate a pending request. Anything that is not a
+/// small regular file with a whitelisted action and a fresh timestamp is
+/// dropped without being acted on.
+fn take_request(config: &UpdateConfig) -> Option<UpdateRequest> {
+    let path = config.request_dir.join(REQUEST_FILE);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_REQUEST_BYTES {
+        log("discarding invalid upgrade request file");
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+    let claimed = config
+        .request_dir
+        .join(format!("request.claimed.{}.json", std::process::id()));
+    if fs::rename(&path, &claimed).is_err() {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&claimed).ok();
+    let valid = match &meta {
+        Some(meta) => meta.file_type().is_file() && meta.len() <= MAX_REQUEST_BYTES,
+        None => false,
+    };
+    if !valid {
+        let _ = fs::remove_file(&claimed);
+        return None;
+    }
+    let bytes = fs::read(&claimed).ok();
+    let _ = fs::remove_file(&claimed);
+    let request: UpdateRequest = match bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok()) {
+        Some(request) => request,
+        None => {
+            log("discarding unparsable upgrade request");
+            return None;
+        }
+    };
+    if request.id.is_empty()
+        || request.id.len() > 64
+        || !request
+            .id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+    {
+        log("discarding upgrade request with invalid id");
+        return None;
+    }
+    if !matches!(
+        request.action.as_str(),
+        "check" | "apply" | "rollback" | "restart"
+    ) {
+        log("discarding upgrade request with unknown action");
+        return None;
+    }
+    let age = now_ms() - request.requested_at_ms;
+    if !(-REQUEST_MAX_AGE_MS..=REQUEST_MAX_AGE_MS).contains(&age) {
+        log("discarding stale upgrade request");
+        return None;
+    }
+    Some(request)
+}
+
+fn previous_binary_path(config: &UpdateConfig) -> PathBuf {
+    match config.bin_path.file_name() {
+        Some(name) => config
+            .bin_path
+            .with_file_name(format!("{}.prev", name.to_string_lossy())),
+        None => config.bin_path.with_extension("prev"),
+    }
+}
+
+async fn perform_restart(client: &Client, config: &UpdateConfig) -> Result<String> {
+    if config.skip_restart {
+        return Ok("已跳过重启（POWERD_UPDATE_SKIP_RESTART=true）".into());
+    }
+    restart_service()?;
+    if wait_for_health(client, &config.health_url).await {
+        Ok("服务已重启并通过健康检查".into())
+    } else {
+        Err(anyhow!("服务已重启，但健康检查未通过"))
+    }
+}
+
+async fn perform_rollback(client: &Client, config: &UpdateConfig) -> Result<String> {
+    let backup = previous_binary_path(config);
+    let current =
+        installed_version(config).unwrap_or_else(|| normalize_version(env!("CARGO_PKG_VERSION")));
+    rollback_binary(config, &backup)?;
+    let restored = installed_version(config).unwrap_or_default();
+    log(&format!("rolled back {current} -> {restored}"));
+    if config.skip_restart {
+        return Ok(format!("已回退 {current} → {restored}（跳过重启）"));
+    }
+    restart_service()?;
+    if wait_for_health(client, &config.health_url).await {
+        Ok(format!("已回退 {current} → {restored} 并重启服务"))
+    } else {
+        Err(anyhow!("已回退到 {restored}，但服务健康检查未通过"))
+    }
+}
+
+struct HandleOutcome {
+    message: Result<String>,
+    latest_version: Option<String>,
+}
+
+fn outcome(message: Result<String>) -> HandleOutcome {
+    HandleOutcome {
+        message,
+        latest_version: None,
+    }
+}
+
+async fn handle_request(
+    client: &Client,
+    config: &UpdateConfig,
+    request: &UpdateRequest,
+) -> HandleOutcome {
+    match request.action.as_str() {
+        "check" => match fetch_latest_version(client, config).await {
+            Ok(wanted) => {
+                let current = installed_version(config)
+                    .unwrap_or_else(|| normalize_version(env!("CARGO_PKG_VERSION")));
+                let message = if compare_versions(&wanted, &current) == Ordering::Greater {
+                    format!("发现新版本 {wanted}（当前 {current}）")
+                } else {
+                    format!("已是最新版本 {current}（最新发布 {wanted}）")
+                };
+                HandleOutcome {
+                    message: Ok(message),
+                    latest_version: Some(wanted),
+                }
+            }
+            Err(err) => outcome(Err(err)),
+        },
+        "apply" => match fetch_latest_version(client, config).await {
+            Ok(wanted) => {
+                let current = installed_version(config)
+                    .unwrap_or_else(|| normalize_version(env!("CARGO_PKG_VERSION")));
+                if compare_versions(&wanted, &current) != Ordering::Greater {
+                    return HandleOutcome {
+                        message: Ok(format!("已是最新版本 {current}（最新发布 {wanted}）")),
+                        latest_version: Some(wanted),
+                    };
+                }
+                let message = match UpgradeLock::acquire(&config.lock_dir) {
+                    Ok(_lock) => match apply_update(client, config, &wanted).await {
+                        Ok(()) => Ok(format!("已升级 {current} → {wanted}")),
+                        Err(err) => Err(err),
+                    },
+                    Err(err) => Err(err),
+                };
+                HandleOutcome {
+                    message,
+                    latest_version: Some(wanted),
+                }
+            }
+            Err(err) => outcome(Err(err)),
+        },
+        "rollback" => outcome(perform_rollback(client, config).await),
+        "restart" => outcome(perform_restart(client, config).await),
+        other => outcome(Err(anyhow!("unknown upgrade action '{other}'"))),
+    }
+}
+
+async fn run_loop(client: Client, config: UpdateConfig) -> Result<()> {
+    let mut status = HelperStatus {
+        updated_at_ms: now_ms(),
+        current_version: normalize_version(env!("CARGO_PKG_VERSION")),
+        installed_version: installed_version(&config),
+        auto_update: config.auto_update,
+        interval_secs: config.interval.as_secs(),
+        last_check_at_ms: None,
+        latest_version: None,
+        handling: None,
+        last_result: None,
+    };
+    write_status(&config, &status)?;
+    log(&format!(
+        "upgrade helper running: version {}, request dir {}, auto update {} (initial delay {}s, interval {}s)",
+        status.current_version,
+        config.request_dir.display(),
+        if config.auto_update { "on" } else { "off" },
+        config.initial_delay.as_secs(),
+        config.interval.as_secs()
+    ));
+
+    let mut next_auto = Instant::now() + config.initial_delay;
+    let mut last_heartbeat = Instant::now();
+    loop {
+        if let Some(request) = take_request(&config) {
+            log(&format!(
+                "handling '{}' request {}",
+                request.action, request.id
+            ));
+            status.handling = Some(Handling {
+                id: request.id.clone(),
+                action: request.action.clone(),
+                started_at_ms: now_ms(),
+            });
+            status.updated_at_ms = now_ms();
+            let _ = write_status(&config, &status);
+
+            let outcome = handle_request(&client, &config, &request).await;
+            if let Some(latest) = outcome.latest_version {
+                status.latest_version = Some(latest);
+            }
+            let result = match &outcome.message {
+                Ok(message) => {
+                    log(message);
+                    UpdateResult {
+                        id: request.id.clone(),
+                        action: request.action.clone(),
+                        ok: true,
+                        message: message.clone(),
+                        finished_at_ms: now_ms(),
+                    }
+                }
+                Err(err) => {
+                    let message = format!("{err:#}");
+                    log(&format!("'{}' failed: {message}", request.action));
+                    UpdateResult {
+                        id: request.id.clone(),
+                        action: request.action.clone(),
+                        ok: false,
+                        message,
+                        finished_at_ms: now_ms(),
+                    }
+                }
+            };
+            status.last_result = Some(result);
+            status.handling = None;
+            status.installed_version = installed_version(&config);
+            status.updated_at_ms = now_ms();
+            let _ = write_status(&config, &status);
+            last_heartbeat = Instant::now();
+            continue;
+        }
+
+        if config.auto_update && Instant::now() >= next_auto {
+            if let Err(err) = run_once(&client, &config, false).await {
+                log(&format!("automatic update check failed: {err:#}"));
+            }
+            if let Ok(latest) = fetch_latest_version(&client, &config).await {
+                status.latest_version = Some(latest);
+            }
+            status.last_check_at_ms = Some(now_ms());
+            status.installed_version = installed_version(&config);
+            status.updated_at_ms = now_ms();
+            let _ = write_status(&config, &status);
+            last_heartbeat = Instant::now();
+            next_auto = Instant::now() + config.interval;
+        }
+
+        if last_heartbeat.elapsed() >= STATUS_HEARTBEAT {
+            status.updated_at_ms = now_ms();
+            status.installed_version = installed_version(&config);
+            let _ = write_status(&config, &status);
+            last_heartbeat = Instant::now();
+        }
+
+        tokio::time::sleep(LOOP_POLL).await;
+    }
+}
+
 pub async fn run_cli(args: &[String]) -> Result<()> {
     let action = args.first().map(String::as_str).unwrap_or("run");
     let config = UpdateConfig::from_env()?;
@@ -449,25 +831,21 @@ pub async fn run_cli(args: &[String]) -> Result<()> {
             let wanted = fetch_latest_version(&client, &config).await?;
             apply_update(&client, &config, &wanted).await
         }
-        "run" => run_once(&client, &config, false).await,
-        "loop" => {
-            if !config.auto_update {
-                log("automatic updates are disabled");
-                return Ok(());
-            }
-            log(&format!(
-                "automatic update loop started (initial delay {}s, interval {}s)",
-                config.initial_delay.as_secs(),
-                config.interval.as_secs()
-            ));
-            tokio::time::sleep(config.initial_delay).await;
-            loop {
-                if let Err(err) = run_once(&client, &config, false).await {
-                    log(&format!("update check failed: {err:#}"));
+        "run" => {
+            // Honour a single request from the web panel if one is waiting,
+            // otherwise perform one regular update check.
+            if let Some(request) = take_request(&config) {
+                let result = handle_request(&client, &config, &request).await;
+                match result.message {
+                    Ok(message) => log(&message),
+                    Err(err) => log(&format!("'{}' failed: {err:#}", request.action)),
                 }
-                tokio::time::sleep(config.interval).await;
+                Ok(())
+            } else {
+                run_once(&client, &config, false).await
             }
         }
+        "loop" => run_loop(client, config).await,
         other => bail!("unknown self-update command '{other}'; use check, apply, run or loop"),
     }
 }
@@ -530,6 +908,7 @@ mod tests {
             initial_delay: Duration::from_secs(0),
             bin_path: bin_path.clone(),
             lock_dir: directory.path().join("upgrade.lock"),
+            request_dir: directory.path().join("update"),
             skip_restart: true,
             verify_binary: false,
         };
@@ -582,6 +961,7 @@ mod tests {
             initial_delay: Duration::from_secs(0),
             bin_path: bin_path.clone(),
             lock_dir: directory.path().join("upgrade.lock"),
+            request_dir: directory.path().join("update"),
             skip_restart: true,
             verify_binary: false,
         };

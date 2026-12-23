@@ -40,6 +40,10 @@ Environment:
                            (default: actual POWERD_BIND port)
   POWERD_DB                SQLite database path (default /var/lib/powerd/powerd.db)
   POWERD_FIRMWARE_DIR      OTA firmware store (default: firmware/ beside POWERD_DB)
+  POWERD_UPDATE_REQUEST_DIR  Directory shared with the root upgrade helper
+                           (default: update/ beside POWERD_DB)
+  POWERD_BIN_PATH          Installed binary replaced by self-update
+                           (default /usr/local/bin/powerd)
   POWERD_MASTER_KEY_FILE   Secret encryption key file (0600)
   POWERD_JWT_KEY_FILE      JWT signing key file (0600)
   POWERD_ADMIN_USERNAME    Bootstrap administrator name when no users exist
@@ -49,7 +53,9 @@ Environment:
   POWERD_REFRESH_TTL_SECS  Refresh cookie lifetime (default 2592000)
   POWERD_LOG_FORMAT        Set json for structured logs (default text)
   RUST_LOG                 Log filter (default powerd=info,tower_http=info,power_service=info)
-  POWERD_AUTO_UPDATE       Enable automatic powerd binary updates (true/false)
+  POWERD_AUTO_UPDATE       Let the upgrade helper run automatic periodic
+                           update checks (true/false); on-demand requests from
+                           the web panel are handled either way
   POWERD_UPDATE_BASE_URL   Release download base (default: GitHub latest)
   POWERD_UPDATE_INTERVAL_SECS      Automatic update check interval (default 86400)
   POWERD_UPDATE_INITIAL_DELAY_SECS Automatic loop startup delay (default 300)
@@ -132,6 +138,50 @@ impl Paths {
                 "/var/lib/powerd/master.key",
             )),
             jwt_key: PathBuf::from(env_or("POWERD_JWT_KEY_FILE", "/var/lib/powerd/jwt.key")),
+        }
+    }
+}
+
+fn maintenance_paths(paths: &Paths) -> power_api::maintenance::MaintenancePaths {
+    power_api::maintenance::MaintenancePaths::new(
+        paths.database.clone(),
+        paths.master_key.clone(),
+        paths.jwt_key.clone(),
+        power_api::default_firmware_dir(),
+    )
+}
+
+/// Commit a restore that an administrator staged from the web panel. This must
+/// run before the database (and the keys) are opened. A failure is reported
+/// but does not stop the service: the stage routine rolls back, so the current
+/// database is still intact.
+fn apply_pending_restore(
+    maintenance: &power_api::maintenance::MaintenancePaths,
+    fatal: bool,
+) -> Result<()> {
+    if let Err(err) = maintenance.ensure_runtime_dirs() {
+        tracing::warn!(error = %err, "could not create maintenance directories");
+    }
+    match power_api::maintenance::apply_staged_restore(maintenance) {
+        Ok(Some(applied)) => {
+            tracing::warn!(
+                source = %applied.source,
+                backup_id = ?applied.backup_id,
+                staged_at = %applied.staged_at,
+                "staged database restore applied"
+            );
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(err) => {
+            tracing::error!(
+                error = %err.message,
+                "staged restore failed and was rolled back; continuing with the current database"
+            );
+            if fatal {
+                return Err(anyhow!("staged restore failed: {}", err.message));
+            }
+            Ok(())
         }
     }
 }
@@ -316,6 +366,7 @@ async fn bootstrap_admin(store: &Store) -> Result<()> {
 
 async fn initialize(bootstrap: bool) -> Result<Paths> {
     let paths = Paths::from_env();
+    apply_pending_restore(&maintenance_paths(&paths), true)?;
     let _ = load_master_cipher(&paths.master_key)?;
     let _ = load_or_create_jwt_key(&paths.jwt_key)?;
     let store = connect_store(&paths).await?;
@@ -331,6 +382,8 @@ async fn initialize(bootstrap: bool) -> Result<Paths> {
 
 async fn serve() -> Result<()> {
     let paths = Paths::from_env();
+    let maintenance = Arc::new(maintenance_paths(&paths));
+    apply_pending_restore(&maintenance, false)?;
     let jwt_key = load_or_create_jwt_key(&paths.jwt_key)?;
     let store = connect_store(&paths).await?;
     bootstrap_admin(&store).await?;
@@ -353,7 +406,8 @@ async fn serve() -> Result<()> {
 
     let service = Arc::new(Service::new(Arc::clone(&store)).await?);
     service.start_background_tasks().await;
-    let state = AppState::new(Arc::clone(&service), auth);
+    let mut state = AppState::new(Arc::clone(&service), auth);
+    state.maintenance = Arc::clone(&maintenance);
     let app = build_router(state);
     let bind = env_or("POWERD_BIND", "0.0.0.0:80");
     let listener = TcpListener::bind(&bind)

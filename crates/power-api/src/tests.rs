@@ -26,6 +26,7 @@ struct TestContext {
     mock_driver: Arc<MockPowerDriver>,
     mock_probe: Arc<MockStatusProbe>,
     _firmware_dir: tempfile::TempDir,
+    _data_dir: tempfile::TempDir,
 }
 
 struct TestResponse {
@@ -41,10 +42,13 @@ impl TestResponse {
 }
 
 async fn setup() -> TestContext {
+    // File-backed, like production: `VACUUM INTO` is a no-op on the shared
+    // in-memory databases sqlx uses for `connect_memory`.
+    let data_dir = tempfile::tempdir().expect("data dir");
     let store = Arc::new(
-        Store::connect_memory(SecretCipher::generate())
+        Store::connect_file(data_dir.path().join("powerd.db"), SecretCipher::generate())
             .await
-            .expect("in-memory store"),
+            .expect("file store"),
     );
     for (username, password, role) in [
         ("admin", ADMIN_PASSWORD, "admin"),
@@ -92,6 +96,12 @@ async fn setup() -> TestContext {
     let firmware_dir = tempfile::tempdir().expect("firmware dir");
     let mut state = AppState::new(service, auth);
     state.firmware_dir = Arc::new(firmware_dir.path().to_path_buf());
+    state.maintenance = Arc::new(super::maintenance::MaintenancePaths::new(
+        data_dir.path().join("powerd.db"),
+        data_dir.path().join("master.key"),
+        data_dir.path().join("jwt.key"),
+        firmware_dir.path().to_path_buf(),
+    ));
     let app = build_router(state.clone());
     TestContext {
         app,
@@ -99,6 +109,7 @@ async fn setup() -> TestContext {
         mock_driver,
         mock_probe,
         _firmware_dir: firmware_dir,
+        _data_dir: data_dir,
     }
 }
 
@@ -1715,4 +1726,268 @@ async fn topology_reports_pins_ports_unbound_channels_and_peer_resolution() {
         .await;
     assert_eq!(peers.status, StatusCode::OK, "{}", peers.body);
     assert!(peers.body["peers"].is_array());
+}
+
+#[tokio::test]
+async fn maintenance_endpoints_are_admin_only() {
+    let ctx = setup().await;
+    let (viewer, _) = ctx.login("viewer", VIEWER_PASSWORD).await;
+
+    for (method, path) in [
+        (Method::GET, "/api/v1/system/backups"),
+        (Method::GET, "/api/v1/system/update"),
+        (Method::POST, "/api/v1/system/update/check"),
+        (Method::POST, "/api/v1/system/update/apply"),
+        (Method::POST, "/api/v1/system/update/rollback"),
+        (Method::POST, "/api/v1/system/restart"),
+        (Method::POST, "/api/v1/system/backups"),
+    ] {
+        let anonymous = ctx.call(method.clone(), path, None, None).await;
+        assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED, "{path}");
+        let forbidden = ctx.call(method, path, Some(&viewer), None).await;
+        assert_eq!(forbidden.status, StatusCode::FORBIDDEN, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn backups_can_be_created_listed_restored_and_deleted() {
+    let ctx = setup().await;
+    let (admin, _) = ctx.login("admin", ADMIN_PASSWORD).await;
+
+    let empty = ctx
+        .call(Method::GET, "/api/v1/system/backups", Some(&admin), None)
+        .await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
+    assert_eq!(empty.body["total"], 0);
+
+    let created = ctx
+        .call(
+            Method::POST,
+            "/api/v1/system/backups?include_firmware=false",
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_str().expect("backup id").to_string();
+    assert!(id.starts_with("powerd-backup-"), "{id}");
+    assert!(id.ends_with(".tar.gz"), "{id}");
+    assert!(created.body["size_bytes"].as_u64().unwrap() > 0);
+
+    let listed = ctx
+        .call(Method::GET, "/api/v1/system/backups", Some(&admin), None)
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body["total"], 1);
+    assert_eq!(listed.body["items"][0]["id"], id.as_str());
+
+    let download = ctx
+        .call_raw(
+            Method::GET,
+            &format!("/api/v1/system/backups/{id}/download"),
+            Some(&admin),
+            Vec::new(),
+            &[],
+        )
+        .await;
+    assert_eq!(download.status, StatusCode::OK);
+    assert_eq!(download.header("content-type"), Some("application/gzip"));
+    assert_eq!(
+        download.header("cache-control"),
+        Some("no-store"),
+        "backups must not be cached by proxies"
+    );
+    assert!(download
+        .header("content-disposition")
+        .unwrap_or_default()
+        .contains(&id));
+
+    let traversal = ctx
+        .call(
+            Method::DELETE,
+            "/api/v1/system/backups/..%2Fmaster.key",
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            traversal.status,
+            StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+        ),
+        "unexpected status {}",
+        traversal.status
+    );
+
+    let status = ctx
+        .call(Method::GET, "/api/v1/system/update", Some(&admin), None)
+        .await;
+    assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+    assert_eq!(status.body["helper_fresh"], false);
+    assert!(status.body["pending_restore"].is_null());
+
+    let restore = ctx
+        .call(
+            Method::POST,
+            &format!("/api/v1/system/backups/{id}/restore"),
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert_eq!(restore.status, StatusCode::OK, "{}", restore.body);
+    assert_eq!(restore.body["staged"]["backup_id"], id.as_str());
+    assert!(restore.body["restart_error"].is_string());
+
+    let pending = super::maintenance::pending_restore(&ctx.state.maintenance)
+        .expect("pending restore")
+        .expect("restore staged");
+    assert_eq!(pending["backup_id"], id.as_str());
+
+    let deleted = ctx
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/system/backups/{id}"),
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+
+    let listed = ctx
+        .call(Method::GET, "/api/v1/system/backups", Some(&admin), None)
+        .await;
+    assert_eq!(listed.body["total"], 0);
+}
+
+fn multipart_body(boundary: &str, file_name: &str, file: &[u8], confirm: Option<&str>) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\nContent-Type: application/gzip\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(file);
+    body.extend_from_slice(b"\r\n");
+    if let Some(value) = confirm {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"confirm\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
+#[tokio::test]
+async fn uploaded_restore_requires_confirmation_and_rejects_invalid_archives() {
+    let ctx = setup().await;
+    let (admin, _) = ctx.login("admin", ADMIN_PASSWORD).await;
+    let content_type = "multipart/form-data; boundary=test-boundary";
+    let headers = [("content-type", content_type)];
+
+    let missing_confirm = multipart_body("test-boundary", "backup.tar.gz", b"data", None);
+    let response = ctx
+        .call_raw(
+            Method::POST,
+            "/api/v1/system/restore",
+            Some(&admin),
+            missing_confirm,
+            &headers,
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        response.body
+    );
+    assert!(super::maintenance::pending_restore(&ctx.state.maintenance)
+        .expect("pending")
+        .is_none());
+
+    let garbage = multipart_body(
+        "test-boundary",
+        "backup.tar.gz",
+        b"not a tarball",
+        Some("true"),
+    );
+    let response = ctx
+        .call_raw(
+            Method::POST,
+            "/api/v1/system/restore",
+            Some(&admin),
+            garbage,
+            &headers,
+        )
+        .await;
+    assert!(
+        matches!(
+            response.status,
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+        ),
+        "unexpected status {}: {}",
+        response.status,
+        response.body
+    );
+    assert!(super::maintenance::pending_restore(&ctx.state.maintenance)
+        .expect("pending")
+        .is_none());
+
+    let created = ctx
+        .call(
+            Method::POST,
+            "/api/v1/system/backups?include_firmware=false",
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_str().expect("backup id");
+    let (_, archive) =
+        super::maintenance::read_backup(&ctx.state.maintenance, id).expect("read backup");
+
+    let upload = multipart_body("test-boundary", "backup.tar.gz", &archive, Some("true"));
+    let response = ctx
+        .call_raw(
+            Method::POST,
+            "/api/v1/system/restore",
+            Some(&admin),
+            upload,
+            &headers,
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    assert!(response.body["staged"]["backup_id"].is_null());
+    assert!(response.body["restart_error"].is_string());
+    assert!(super::maintenance::pending_restore(&ctx.state.maintenance)
+        .expect("pending")
+        .is_some());
+}
+
+#[tokio::test]
+async fn update_actions_report_updater_unavailable_without_a_fresh_helper() {
+    let ctx = setup().await;
+    let (admin, _) = ctx.login("admin", ADMIN_PASSWORD).await;
+
+    for path in [
+        "/api/v1/system/update/check",
+        "/api/v1/system/update/apply",
+        "/api/v1/system/update/rollback",
+        "/api/v1/system/restart",
+    ] {
+        let response = ctx.call(Method::POST, path, Some(&admin), None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{path}: {}",
+            response.body
+        );
+        assert_eq!(
+            response.body["error"]["code"], "updater_unavailable",
+            "{path}"
+        );
+    }
 }

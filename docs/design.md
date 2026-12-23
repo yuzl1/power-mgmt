@@ -1433,7 +1433,7 @@ sudo POWERD_ADMIN_USERNAME=admin POWERD_ADMIN_PASSWORD='...' powerd serve
 ### 11.3 备份与升级
 
 - 备份：至少备份 SQLite（推荐 `sqlite3 /var/lib/powerd/powerd.db ".backup '/backup/powerd-$(date +%F).db'"`，保留 30 天）、`/var/lib/powerd/master.key`、`/var/lib/powerd/jwt.key`、`/etc/powerd/powerd.env` 与 `/etc/powerd/upgrade.env`；备份目录权限设为 `0700`，不要提交到 Git。
-- `powerd` 二进制升级：`powerd self-update check` / `apply`（Buildroot 上可由 `/etc/init.d/S99powerd-upgrade` 调用 `powerd-upgrade loop`，systemd 使用 `powerd-upgrade.timer`）。从 GitHub Release 读取 `VERSION`、`powerd-armv7-musleabihf` 与 `.sha256`，校验 SHA-256 与 `--version` 后原子替换、保留 `.prev`、重启并轮询 `/api/v1/health`，失败自动回滚。板端无 curl/openssl 也可用内置 rustls 通过 HTTPS 下载。
+- `powerd` 二进制升级：`powerd self-update check` / `apply`（Buildroot 上可由 `/etc/init.d/S99powerd-upgrade` 调用 `powerd-upgrade loop`，systemd 使用常驻的 `powerd-upgrade.service`（`powerd-upgrade loop`））。从 GitHub Release 读取 `VERSION`、`powerd-armv7-musleabihf` 与 `.sha256`，校验 SHA-256 与 `--version` 后原子替换、保留 `.prev`、重启并轮询 `/api/v1/health`，失败自动回滚。该 loop 同时处理管理面板通过 `update/request.json` 提交的检查、升级、回退和重启请求。板端无 curl/openssl 也可用内置 rustls 通过 HTTPS 下载。
 - 内核、Bootloader、rootfs 与 init 脚本升级：重新构建并刷写由 `yuzl1/RV06_03_Linux_SDK` 生成的 SD 卡镜像；该流程不走 `powerd self-update`。
 - ESP32-C3 节点：首次刷写合并镜像；后续通过管理端节点页 OTA（只上传 `powernode.bin`，保留 NVS），节点校验 SHA-256 后切槽，并在初始化完成后确认启动镜像。自动回滚依赖 bootloader rollback 配置，需在真实 C3 上验收。
 - 日志：systemd 使用 `journalctl -u powerd -f`；Buildroot 使用 `/var/log/powerd.log`（tmpfs，重启清空）。应用日志 JSON 格式包含 `request_id`。

@@ -17,14 +17,10 @@ start() {
         echo "$DAEMON is not installed"
         return 1
     fi
-    auto=false
-    if [ -r "$ENVFILE" ]; then
-        auto=$(sed -n 's/^POWERD_AUTO_UPDATE=//p' "$ENVFILE" | tail -n 1)
-    fi
-    if [ "$auto" != "true" ]; then
-        echo "$NAME is disabled in $ENVFILE"
-        return 0
-    fi
+    # The loop always runs: the web panel submits on-demand check/apply/
+    # rollback/restart requests through the update request directory.
+    # POWERD_AUTO_UPDATE only controls the automatic periodic checks inside
+    # the loop.
     if is_running; then
         echo "$NAME is already running (pid $(cat "$PIDFILE"))"
         return 0

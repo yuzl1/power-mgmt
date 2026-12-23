@@ -8,6 +8,7 @@ const tabs = [
   { path: '/settings', label: '系统设置' },
   { path: '/users', label: '用户' },
   { path: '/secrets', label: '机密' },
+  { path: '/maintenance', label: '维护' },
 ]
 </script>
 

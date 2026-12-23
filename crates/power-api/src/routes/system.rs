@@ -124,6 +124,8 @@ async fn system_info(State(state): State<AppState>, _user: AuthUser) -> ApiResul
         "features": {
             "web_embedded": cfg!(feature = "embed-web"),
             "ota": true,
+            "backups": true,
+            "upgrade": true,
             "https_server": false,
         }
     })))
@@ -238,6 +240,16 @@ async fn openapi(_user: AuthUser) -> Json<Value> {
         "/secrets/{id}": {"patch": {"summary": "Update encrypted secret"}, "delete": {"summary": "Delete secret"}},
         "/users": {"get": {"summary": "List users"}, "post": {"summary": "Create user"}},
         "/users/{id}": {"patch": {"summary": "Update user role or password"}, "delete": {"summary": "Delete user"}},
+        "/system/backups": {"get": {"summary": "List on-device backup archives"}, "post": {"summary": "Create a database and key backup archive"}},
+        "/system/backups/{id}": {"delete": {"summary": "Delete a backup archive"}},
+        "/system/backups/{id}/download": {"get": {"summary": "Download a backup archive"}},
+        "/system/backups/{id}/restore": {"post": {"summary": "Stage a stored backup for restore on next start"}},
+        "/system/restore": {"post": {"summary": "Upload and stage a backup archive for restore"}},
+        "/system/update": {"get": {"summary": "Read installed version and upgrade helper status"}},
+        "/system/update/check": {"post": {"summary": "Ask the upgrade helper to check for a new release"}},
+        "/system/update/apply": {"post": {"summary": "Ask the upgrade helper to upgrade the binary"}},
+        "/system/update/rollback": {"post": {"summary": "Ask the upgrade helper to roll back to powerd.prev"}},
+        "/system/restart": {"post": {"summary": "Restart the powerd service"}},
         "/openapi.json": {"get": {"summary": "This API document"}},
         "/ws": {"get": {"summary": "WebSocket using a one-time ticket"}}
     });

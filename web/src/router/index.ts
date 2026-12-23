@@ -66,6 +66,12 @@ const router = createRouter({
       meta: { title: '机密管理', adminOnly: true },
     },
     {
+      path: '/maintenance',
+      name: 'maintenance',
+      component: () => import('@/views/MaintenanceView.vue'),
+      meta: { title: '备份与升级', adminOnly: true },
+    },
+    {
       path: '/:pathMatch(.*)*',
       redirect: '/',
     },

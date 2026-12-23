@@ -168,8 +168,7 @@ if [[ "$INIT_SYSTEM" == "systemd" ]]; then
   install -m 0644 "$ROOT/deploy/powerd.service" /etc/systemd/system/powerd.service
   install -m 0644 "$ROOT/deploy/powerd-upgrade.service" \
     /etc/systemd/system/powerd-upgrade.service
-  install -m 0644 "$ROOT/deploy/powerd-upgrade.timer" \
-    /etc/systemd/system/powerd-upgrade.timer
+  rm -f /etc/systemd/system/powerd-upgrade.timer
   install -m 0644 "$ROOT/deploy/99-powerd-gpio.rules" \
     /etc/udev/rules.d/99-powerd-gpio.rules
   install -d -m 0755 /etc/sysctl.d
@@ -210,7 +209,8 @@ if [[ "$START_SERVICE" -eq 1 ]]; then
     exit 1
   fi
   if [[ "$INIT_SYSTEM" == "systemd" ]]; then
-    systemctl enable --now powerd powerd-upgrade.timer
+    systemctl disable --now powerd-upgrade.timer 2>/dev/null || true
+    systemctl enable --now powerd powerd-upgrade.service
     systemctl --no-pager --full status powerd || true
   else
     /etc/init.d/powerd start
@@ -219,7 +219,7 @@ if [[ "$START_SERVICE" -eq 1 ]]; then
 else
   echo "installation complete"
   if [[ "$INIT_SYSTEM" == "systemd" ]]; then
-    echo "next: sudo systemctl enable --now powerd powerd-upgrade.timer"
+    echo "next: sudo systemctl enable --now powerd powerd-upgrade.service"
     echo "initial credentials (if newly created): /root/powerd-admin-password.txt"
   else
     echo "next: /etc/init.d/powerd start"

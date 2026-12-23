@@ -104,6 +104,38 @@ impl Store {
         Ok(page_count.saturating_mul(page_size))
     }
 
+    /// Highest migration version compiled into this binary. Used to refuse
+    /// restoring a database snapshot written by a newer release.
+    pub fn latest_migration_version() -> i64 {
+        sqlx::migrate!("./migrations")
+            .migrations
+            .iter()
+            .map(|migration| migration.version)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Write a consistent snapshot of the live database to `path` using
+    /// SQLite's `VACUUM INTO`. Works while the service keeps using the
+    /// original database and produces a standalone file without WAL.
+    ///
+    /// Only file-backed stores can be snapshotted: for sqlx's shared in-memory
+    /// databases `VACUUM INTO` succeeds without writing anything.
+    pub async fn vacuum_into(&self, path: impl AsRef<Path>) -> Result<(), StoreError> {
+        let path = path.as_ref();
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        let target = path
+            .to_str()
+            .ok_or_else(|| StoreError::Validation("snapshot path is not valid UTF-8".into()))?;
+        sqlx::query("VACUUM INTO ?")
+            .bind(target)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     // ------------------------------------------------------------------
     // Users
     // ------------------------------------------------------------------
@@ -1720,6 +1752,37 @@ mod tests {
         Store::connect_memory(SecretCipher::generate())
             .await
             .expect("in-memory store should migrate")
+    }
+
+    #[tokio::test]
+    async fn vacuum_into_writes_a_consistent_snapshot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::connect_file(dir.path().join("source.db"), SecretCipher::generate())
+            .await
+            .expect("file store");
+        let target = dir.path().join("snapshot.db");
+        store.vacuum_into(&target).await.expect("vacuum snapshot");
+        assert!(
+            target.exists(),
+            "VACUUM INTO did not create {}",
+            target.display()
+        );
+        let restored = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&target)
+                    .read_only(true),
+            )
+            .await
+            .expect("open snapshot");
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'users'",
+        )
+        .fetch_one(&restored)
+        .await
+        .expect("count tables");
+        assert_eq!(tables, 1);
     }
 
     fn sample_device(node_id: Option<&str>) -> Device {

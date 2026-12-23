@@ -146,3 +146,50 @@ export const api = {
     apiRequest<T>(path, { method: 'PATCH', body }),
   delete: <T>(path: string) => apiRequest<T>(path, { method: 'DELETE' }),
 }
+
+function dispositionFileName(value: string | null) {
+  if (!value) return null
+  const match = /filename="?([^";]+)"?/i.exec(value)
+  return match ? match[1].trim() : null
+}
+
+/**
+ * Download a file from an authenticated endpoint and hand it to the browser.
+ * Uses the same refresh-once behaviour as `apiRequest`.
+ */
+export async function apiDownload(path: string, fallbackName = 'download'): Promise<void> {
+  const request = (token: string | null) =>
+    fetch(`/api/v1${path}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      credentials: 'include',
+    })
+
+  let response: Response
+  try {
+    response = await request(accessToken)
+  } catch {
+    throw new ApiError('无法连接 powerd 服务，请检查网络或服务状态', 0, 'network_error')
+  }
+  if (response.status === 401) {
+    try {
+      const refreshed = await refreshAccessToken()
+      response = await request(refreshed.access_token)
+    } catch {
+      setAccessToken(null)
+      unauthorizedHandler?.()
+      throw new ApiError('登录已过期，请重新登录', 401, 'unauthorized')
+    }
+  }
+  if (!response.ok) throw await parseError(response)
+
+  const blob = await response.blob()
+  const name = dispositionFileName(response.headers.get('content-disposition')) ?? fallbackName
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = name
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
+}

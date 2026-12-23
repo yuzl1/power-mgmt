@@ -1,16 +1,20 @@
 [Unit]
-Description=Power Manager release self-update
+Description=Power Manager release self-update helper
 Documentation=file:/usr/local/share/doc/powerd/README.md
 After=network-online.target powerd.service
 Wants=network-online.target
 
 [Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/powerd-upgrade run
+# Long running: handles on-demand check/apply/rollback/restart requests from
+# the web panel and, when POWERD_AUTO_UPDATE=true, periodic checks.
+Type=simple
+ExecStart=/usr/local/sbin/powerd-upgrade loop
+Restart=always
+RestartSec=30
 User=root
 Group=root
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=full
-ReadWritePaths=/usr/local/bin /etc/powerd /var/log /var/run
+ReadWritePaths=/usr/local/bin /etc/powerd /var/log /var/run /var/lib/powerd

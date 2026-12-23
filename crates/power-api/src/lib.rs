@@ -1,6 +1,7 @@
 pub mod auth;
 mod dto;
 pub mod error;
+pub mod maintenance;
 pub mod network;
 mod routes;
 pub mod runtime;
@@ -25,7 +26,11 @@ pub use auth::AuthState;
 pub use error::{ApiError, ApiResult};
 pub use runtime::{default_firmware_dir, NodeOperationLocks, OtaDownloadStore, ReplayCache};
 
-use routes::{auth_router, devices_router, firmware_routes, nodes_router, system_router, ws_route};
+use maintenance::MaintenancePaths;
+use routes::{
+    auth_router, devices_router, firmware_routes, maintenance_routes, nodes_router, system_router,
+    ws_route,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -33,6 +38,7 @@ pub struct AppState {
     pub auth: Arc<AuthState>,
     pub started_at: Instant,
     pub firmware_dir: Arc<PathBuf>,
+    pub maintenance: Arc<MaintenancePaths>,
     pub node_locks: NodeOperationLocks,
     pub replay_cache: ReplayCache,
     pub ota_downloads: OtaDownloadStore,
@@ -45,6 +51,7 @@ impl AppState {
             auth,
             started_at: Instant::now(),
             firmware_dir: Arc::new(default_firmware_dir()),
+            maintenance: Arc::new(MaintenancePaths::from_env()),
             node_locks: NodeOperationLocks::default(),
             replay_cache: ReplayCache::default(),
             ota_downloads: OtaDownloadStore::default(),
@@ -58,6 +65,7 @@ pub fn api_router() -> Router<AppState> {
         .nest("/devices", devices_router())
         .nest("/nodes", nodes_router())
         .merge(firmware_routes())
+        .merge(maintenance_routes())
         .merge(system_router())
         .merge(ws_route())
         .fallback(api_not_found)
