@@ -4,6 +4,7 @@ import { NAlert, NButton, NInput, NModal, useMessage } from 'naive-ui'
 import { api } from '@/api/client'
 import type { Device } from '@/api/types'
 import { ACTION_LABELS } from '@/utils/catalog'
+import { randomUuid } from '@/utils/id'
 import { useAuthStore } from '@/stores/auth'
 
 const props = withDefaults(
@@ -64,7 +65,7 @@ async function execute() {
       payload,
       {
         headers: {
-          'Idempotency-Key': crypto.randomUUID(),
+          'Idempotency-Key': randomUuid(),
         },
       },
     )
