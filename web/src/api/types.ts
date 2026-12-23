@@ -55,6 +55,7 @@ export interface NodeView {
   ip_source: string
   ip_updated_at: string | null
   ports: NodePort[]
+  gpios?: NodeGpio[]
   channel_count: number
   max_pulse_ms: number
   heartbeat_interval_ms: number
@@ -66,6 +67,14 @@ export interface NodeView {
   channels: NodeChannel[]
   created_at: string
   updated_at: string
+}
+
+export interface NodeGpio {
+  gpio: number
+  usable: boolean
+  reserved: boolean
+  note: string
+  channel: number | null
 }
 
 export interface NodeCreated extends NodeView {
@@ -153,9 +162,49 @@ export interface TopologyAssignment {
   device_id: string | null
   device_name: string
   action: string
+  slot?: string
   channel?: number
   step?: number
   bound?: boolean
+}
+
+export interface ServerGpioAssignment {
+  device_id?: string | null
+  device_name: string
+  action: string
+  slot?: string
+  step?: number
+}
+
+export interface ServerGpioPin {
+  pin: number | null
+  label: string
+  kind: string
+  function: string
+  gpiochip: string | null
+  line: number | null
+  chip_label: string | null
+  line_verified: boolean
+  selectable: boolean
+  status: string
+  assignments: ServerGpioAssignment[]
+}
+
+export interface ServerGpioPins {
+  board: string
+  pin_template_note: string
+  logic_note: string
+  gpio_chips: unknown[]
+  pins: ServerGpioPin[]
+  unmapped_local_gpios: Array<Record<string, unknown>>
+}
+
+export interface TopologyUnmappedLocalGpio {
+  gpiochip: string
+  line: number
+  device_id: string | null
+  device_name: string
+  action: string
 }
 
 export interface TopologyPin {
@@ -274,7 +323,8 @@ export interface TopologyResponse {
     interfaces: NetworkInterface[]
     pins: TopologyPin[]
     pin_template_note: string
-    unmapped_local_gpios: Array<Record<string, unknown>>
+    logic_note?: string
+    unmapped_local_gpios: TopologyUnmappedLocalGpio[]
   }
   nodes: TopologyNode[]
   devices: TopologyDevice[]
@@ -299,6 +349,10 @@ export interface Device {
   reset_driver_type: string | null
   reset_node_id: string | null
   reset_channel: number | null
+  power_local_gpiochip: string | null
+  power_local_line: number | null
+  reset_local_gpiochip: string | null
+  reset_local_line: number | null
   pulse_ms: number
   active_level: number
   force_off_ms: number

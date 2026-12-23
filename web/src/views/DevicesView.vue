@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import {
   NButton,
   NInput,
@@ -9,19 +9,16 @@ import {
   NSelect,
   NSkeleton,
   NSwitch,
-  NTag,
   useDialog,
   useMessage,
 } from 'naive-ui'
 import { api } from '@/api/client'
 import type { Device, DeviceAction, NodeView } from '@/api/types'
-import ExecuteActionModal from '@/components/ExecuteActionModal.vue'
+import ServerGpioField from '@/components/ServerGpioField.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useRealtimeStore } from '@/stores/realtime'
 import {
-  ACTION_LABELS,
-  ACTION_OPTIONS,
   DRIVER_LABELS,
   DRIVER_OPTIONS,
   FORM_FACTOR_LABELS,
@@ -30,6 +27,7 @@ import {
 } from '@/utils/catalog'
 import { formatTime } from '@/utils/format'
 
+const route = useRoute()
 const router = useRouter()
 const message = useMessage()
 const dialog = useDialog()
@@ -57,19 +55,18 @@ const createForm = reactive({
   power_driver_type: 'local_gpio',
   power_node_id: null as string | null,
   power_channel: null as number | null,
+  power_gpio: null as number | null,
+  power_local_gpiochip: null as string | null,
+  power_local_line: null as number | null,
   pulse_ms: 150,
   active_level: 0,
   force_off_ms: 5000,
 })
 
-const executeDialog = reactive({
-  show: false,
-  device: null as Device | null,
-  actionName: '',
-})
-
 const statusOptions = Object.entries(STATUS_LABELS)
-  .filter(([key]) => ['unknown', 'offline', 'reachable', 'online', 'sleeping', 'error', 'transitioning'].includes(key))
+  .filter(([key]) =>
+    ['unknown', 'offline', 'reachable', 'online', 'sleeping', 'error', 'transitioning'].includes(key),
+  )
   .map(([value, label]) => ({ value, label }))
 
 const filteredDevices = computed(() => {
@@ -103,6 +100,57 @@ const channelOptions = computed(() =>
     label: `CH${channel.channel} · ${channel.name || '继电器'} · GPIO${channel.gpio ?? '?'}`,
   })),
 )
+const gpioReportAvailable = computed(() => (selectedNode.value?.gpios?.length ?? 0) > 0)
+
+function deviceUsingChannel(nodeId: string, channel: number) {
+  return devices.value.find(
+    (device) =>
+      (device.power_driver_type === 'esp32c3_node' &&
+        device.power_node_id === nodeId &&
+        device.power_channel === channel) ||
+      (device.reset_driver_type === 'esp32c3_node' &&
+        device.reset_node_id === nodeId &&
+        device.reset_channel === channel),
+  )
+}
+
+const gpioOptions = computed(() => {
+  const node = selectedNode.value
+  if (!node) return []
+  return (node.gpios ?? []).map((gpio) => {
+    const channel = gpio.channel ?? null
+    const bound = channel === null ? undefined : deviceUsingChannel(node.id, channel)
+    const disabled = !gpio.usable || gpio.reserved || Boolean(bound)
+    let suffix: string
+    if (!gpio.usable || gpio.reserved) {
+      suffix = '保留引脚'
+    } else if (bound) {
+      suffix = `已用于「${bound.name}」`
+    } else if (channel !== null) {
+      suffix = `CH${channel} · 空闲`
+    } else {
+      suffix = '可用'
+    }
+    return {
+      value: gpio.gpio,
+      label: `GPIO${gpio.gpio} · ${suffix}`,
+      disabled,
+    }
+  })
+})
+
+function firstFreeGpio(node: NodeView | undefined) {
+  if (!node) return null
+  const free = (node.gpios ?? []).find(
+    (gpio) =>
+      gpio.usable &&
+      !gpio.reserved &&
+      (gpio.channel === null ||
+        gpio.channel === undefined ||
+        !deviceUsingChannel(node.id, gpio.channel)),
+  )
+  return free?.gpio ?? null
+}
 const nodeOptions = computed(() =>
   nodes.value.map((node) => ({
     value: node.id,
@@ -114,8 +162,17 @@ function liveStatus(device: Device) {
   return realtime.deviceStatuses[device.id]?.status ?? device.status
 }
 
-function configuredActions(deviceId: string) {
-  return (actionsByDevice.value[deviceId] ?? []).filter((item) => item.enabled)
+function driverText(device: Device) {
+  const driver = DRIVER_LABELS[device.power_driver_type] ?? device.power_driver_type
+  if (device.power_driver_type === 'esp32c3_node') {
+    const node = nodes.value.find((item) => item.id === device.power_node_id)
+    return `${node?.name ?? '未绑定节点'} · CH${device.power_channel ?? '?'}`
+  }
+  return driver
+}
+
+function actionCount(deviceId: string) {
+  return (actionsByDevice.value[deviceId] ?? []).filter((item) => item.enabled).length
 }
 
 async function load(silent = false) {
@@ -152,8 +209,14 @@ function resetCreateForm() {
   createForm.sort_order = (devices.value.reduce((max, item) => Math.max(max, item.sort_order), 0) || 0) + 10
   createForm.tagsText = ''
   createForm.enabled = true
-  createForm.power_driver_type =
-    nodes.value.some((node) => node.channels.length > 0) ? 'esp32c3_node' : 'local_gpio'
+  createForm.power_driver_type = nodes.value.some((node) => node.channels.length > 0)
+    ? 'esp32c3_node'
+    : 'local_gpio'
+  createForm.power_node_id = null
+  createForm.power_channel = null
+  createForm.power_gpio = null
+  createForm.power_local_gpiochip = null
+  createForm.power_local_line = null
   createForm.pulse_ms = 150
   createForm.active_level = 0
   createForm.force_off_ms = 5000
@@ -165,22 +228,48 @@ function openCreate() {
   createModal.value = true
 }
 
+function applyNodeSelection(node: NodeView | undefined) {
+  if (!node) {
+    createForm.power_channel = null
+    createForm.power_gpio = null
+    return
+  }
+  if ((node.gpios?.length ?? 0) > 0) {
+    createForm.power_gpio = firstFreeGpio(node)
+    createForm.power_channel = null
+  } else {
+    createForm.power_gpio = null
+    createForm.power_channel = node.channels[0]?.channel ?? null
+  }
+}
+
+function chooseLocalPin(value: { gpiochip: string; line: number } | null) {
+  createForm.power_local_gpiochip = value?.gpiochip ?? null
+  createForm.power_local_line = value?.line ?? null
+}
+
 function chooseDriver(driver: string) {
   createForm.power_driver_type = driver
+  if (driver !== 'local_gpio') {
+    createForm.power_local_gpiochip = null
+    createForm.power_local_line = null
+  }
   if (driver === 'esp32c3_node') {
-    const node = nodes.value.find((item) => item.enabled && item.channels.length > 0) ?? nodes.value.find((item) => item.channels.length > 0)
+    const node =
+      nodes.value.find((item) => item.enabled && item.channels.length > 0) ??
+      nodes.value.find((item) => item.channels.length > 0)
     createForm.power_node_id = node?.id ?? null
-    createForm.power_channel = node?.channels[0]?.channel ?? null
+    applyNodeSelection(node)
   } else {
     createForm.power_node_id = null
     createForm.power_channel = null
+    createForm.power_gpio = null
   }
 }
 
 function chooseNode(nodeId: string) {
   createForm.power_node_id = nodeId
-  const node = nodes.value.find((item) => item.id === nodeId)
-  createForm.power_channel = node?.channels[0]?.channel ?? null
+  applyNodeSelection(nodes.value.find((item) => item.id === nodeId))
 }
 
 async function submitCreate() {
@@ -189,8 +278,16 @@ async function submitCreate() {
     return
   }
   if (createForm.power_driver_type === 'esp32c3_node') {
-    if (!createForm.power_node_id || createForm.power_channel === null) {
-      message.warning('ESP32-C3 设备必须绑定节点和继电器通道')
+    if (!createForm.power_node_id) {
+      message.warning('请选择 ESP32-C3 节点')
+      return
+    }
+    if (gpioReportAvailable.value && createForm.power_gpio === null) {
+      message.warning('请选择一路继电器 GPIO')
+      return
+    }
+    if (!gpioReportAvailable.value && createForm.power_channel === null) {
+      message.warning('该节点还没有可用通道，请先在节点管理中编辑通道')
       return
     }
   }
@@ -219,7 +316,16 @@ async function submitCreate() {
     }
     if (createForm.power_driver_type === 'esp32c3_node') {
       payload.power_node_id = createForm.power_node_id
-      payload.power_channel = createForm.power_channel
+      if (gpioReportAvailable.value) {
+        payload.power_gpio = createForm.power_gpio
+      } else {
+        payload.power_channel = createForm.power_channel
+      }
+    } else if (createForm.power_driver_type === 'local_gpio') {
+      if (createForm.power_local_gpiochip && createForm.power_local_line !== null) {
+        payload.power_local_gpiochip = createForm.power_local_gpiochip
+        payload.power_local_line = createForm.power_local_line
+      }
     }
     const created = await api.post<Device>('/devices', payload)
     message.success('设备已创建，继续配置动作与探测器')
@@ -264,18 +370,6 @@ function removeDevice(device: Device) {
   })
 }
 
-function openExecute(device: Device, actionName: string) {
-  executeDialog.device = device
-  executeDialog.actionName = actionName
-  executeDialog.show = true
-}
-
-function quickActionType(actionName: string) {
-  if (actionName === 'force_power_off') return 'error'
-  if (actionName === 'power_on') return 'primary'
-  return 'default'
-}
-
 watch(
   () => realtime.resyncVersion,
   () => {
@@ -283,8 +377,22 @@ watch(
   },
 )
 
+watch(
+  () => route.query.create,
+  (value) => {
+    if (value === '1' && auth.isAdmin) {
+      openCreate()
+      void router.replace({ path: '/devices' })
+    }
+  },
+)
+
 onMounted(() => {
   void load()
+  if (route.query.create === '1' && auth.isAdmin) {
+    openCreate()
+    void router.replace({ path: '/devices' })
+  }
 })
 </script>
 
@@ -293,19 +401,22 @@ onMounted(() => {
     <header class="page-header">
       <div>
         <h1 class="page-title">设备管理</h1>
-        <p class="page-subtitle">每台设备的动作、探测器与执行驱动都可以独立配置</p>
+        <p class="page-subtitle">日常开关机请到控制台；这里用于维护设备绑定与动作配置</p>
       </div>
-      <n-button v-if="auth.isAdmin" type="primary" @click="openCreate">＋ 新增设备</n-button>
+      <div class="row">
+        <n-button secondary @click="router.push('/')">返回控制台</n-button>
+        <n-button v-if="auth.isAdmin" type="primary" @click="openCreate">＋ 新增设备</n-button>
+      </div>
     </header>
 
-    <section class="pd-card pd-card-pad stack">
+    <section class="pd-card list-card">
       <div class="toolbar">
         <div class="filters">
           <n-input
             v-model:value="query"
             clearable
             placeholder="搜索名称、描述、标签或驱动"
-            style="width: min(330px, 100%)"
+            style="width: min(320px, 100%)"
           />
           <n-select
             v-model:value="statusFilter"
@@ -322,101 +433,65 @@ onMounted(() => {
             style="width: 130px"
           />
         </div>
-        <div class="muted small-text">
-          显示 {{ filteredDevices.length }} / {{ devices.length }} 台设备
-        </div>
+        <div class="muted small-text">共 {{ filteredDevices.length }} 台</div>
       </div>
 
-      <div v-if="loading" class="stack">
-        <n-skeleton text :repeat="7" />
-      </div>
+      <div v-if="loading" class="pd-card-pad"><n-skeleton text :repeat="6" /></div>
       <div v-else-if="filteredDevices.length === 0" class="empty-state">
         {{ devices.length ? '没有符合筛选条件的设备。' : '尚未添加设备。点击右上角“新增设备”开始。' }}
       </div>
-      <div v-else class="device-card-grid">
-        <article
+      <div v-else class="device-rows">
+        <div class="row-head">
+          <span>设备</span>
+          <span>执行方式</span>
+          <span>状态</span>
+          <span>动作</span>
+          <span>最后检测</span>
+          <span class="row-ops">操作</span>
+        </div>
+        <div
           v-for="device in filteredDevices"
           :key="device.id"
-          class="device-card"
+          class="device-row"
           :class="{ disabled: !device.enabled }"
         >
-          <div class="row-between device-head">
-            <div>
-              <button class="name-link" type="button" @click="router.push(`/devices/${device.id}`)">
-                {{ device.name }}
-              </button>
-              <div class="muted small-text">
-                {{ FORM_FACTOR_LABELS[device.form_factor] ?? device.form_factor }}
-              </div>
-            </div>
-            <status-tag :status="liveStatus(device)" />
+          <div class="cell-device">
+            <button class="name-link" type="button" @click="router.push(`/devices/${device.id}`)">
+              {{ device.name }}
+            </button>
+            <span class="muted small-text">
+              {{ FORM_FACTOR_LABELS[device.form_factor] ?? device.form_factor }}
+              <template v-if="device.description"> · {{ device.description }}</template>
+            </span>
           </div>
-
-          <div v-if="device.tags.length" class="tag-list">
-            <n-tag v-for="tag in device.tags.slice(0, 4)" :key="tag" size="tiny" :bordered="false">
-              {{ tag }}
-            </n-tag>
-            <span v-if="device.tags.length > 4" class="muted small-text">+{{ device.tags.length - 4 }}</span>
+          <div class="cell muted small-text">{{ driverText(device) }}</div>
+          <div class="cell"><status-tag :status="liveStatus(device)" /></div>
+          <div class="cell muted small-text">
+            {{ actionCount(device.id) ? `${actionCount(device.id)} 个动作` : '未配置' }}
           </div>
-          <p v-else class="device-description muted small-text">
-            {{ device.description || '暂无描述' }}
-          </p>
-
-          <div class="device-meta-grid">
-            <div>
-              <span>执行方式</span>
-              <strong>{{ DRIVER_LABELS[device.power_driver_type] ?? device.power_driver_type }}</strong>
-              <small v-if="device.power_driver_type === 'esp32c3_node'" class="mono">
-                {{ nodes.find((node) => node.id === device.power_node_id)?.name ?? device.power_node_id }} · CH{{ device.power_channel }}
-              </small>
-            </div>
-            <div>
-              <span>最后检测</span>
-              <strong>{{ formatTime(device.last_status_at) }}</strong>
-              <small v-if="device.last_online_at">
-                最近在线 {{ formatTime(device.last_online_at) }}
-              </small>
-            </div>
+          <div class="cell muted small-text">{{ formatTime(device.last_status_at) }}</div>
+          <div class="cell row-ops">
+            <n-switch
+              :value="device.enabled"
+              size="small"
+              :loading="enablingId === device.id"
+              :disabled="!auth.isAdmin"
+              @update:value="(value: boolean) => toggleEnabled(device, value)"
+            />
+            <n-button size="tiny" secondary @click="router.push(`/devices/${device.id}`)">
+              {{ auth.isAdmin ? '配置' : '详情' }}
+            </n-button>
+            <n-button
+              v-if="auth.isAdmin"
+              size="tiny"
+              quaternary
+              type="error"
+              @click="removeDevice(device)"
+            >
+              删除
+            </n-button>
           </div>
-
-          <div class="device-actions-block">
-            <div class="device-card-label">快捷动作</div>
-            <div v-if="configuredActions(device.id).length" class="quick-actions">
-              <button
-                v-for="item in configuredActions(device.id).filter((action) => action.action !== 'force_power_off' || auth.isAdmin)"
-                :key="item.action"
-                type="button"
-                class="mini-action"
-                :class="quickActionType(item.action)"
-                :disabled="!device.enabled"
-                @click="openExecute(device, item.action)"
-              >
-                {{ ACTION_LABELS[item.action] ?? item.action }}
-              </button>
-            </div>
-            <span v-else class="muted small-text">尚未配置动作</span>
-          </div>
-
-          <div class="device-footer">
-            <label class="row small-text">
-              <n-switch
-                :value="device.enabled"
-                :loading="enablingId === device.id"
-                :disabled="!auth.isAdmin"
-                @update:value="(value: boolean) => toggleEnabled(device, value)"
-              />
-              <span :class="device.enabled ? 'ok-text' : 'muted'">{{ device.enabled ? '已启用' : '已禁用' }}</span>
-            </label>
-            <div class="row gap-sm">
-              <n-button size="tiny" secondary @click="router.push(`/devices/${device.id}`)">
-                {{ auth.isAdmin ? '配置' : '详情' }}
-              </n-button>
-              <n-button v-if="auth.isAdmin" size="tiny" quaternary type="error" @click="removeDevice(device)">
-                删除
-              </n-button>
-            </div>
-          </div>
-        </article>
+        </div>
       </div>
     </section>
 
@@ -463,7 +538,20 @@ onMounted(() => {
                 @update:value="chooseNode"
               />
             </label>
-            <label class="field">
+            <label v-if="gpioReportAvailable" class="field">
+              <span>继电器 GPIO *</span>
+              <n-select
+                v-model:value="createForm.power_gpio"
+                :options="gpioOptions"
+                :disabled="!selectedNode"
+                placeholder="选择 GPIO"
+              />
+              <span class="field-hint">
+                选项来自节点自报的可用 GPIO。没接通道的 GPIO 会自动分配一路通道并下发到节点；
+                已绑定设备的 GPIO 不可重复选择。接继电器前请断电并用万用表确认接线。
+              </span>
+            </label>
+            <label v-else class="field">
               <span>继电器通道 *</span>
               <n-select
                 v-model:value="createForm.power_channel"
@@ -471,8 +559,30 @@ onMounted(() => {
                 :disabled="!selectedNode"
                 placeholder="选择通道"
               />
+              <span class="field-hint">
+                <template v-if="selectedNode && selectedNode.channels.length">
+                  该节点固件还没有上报 GPIO 列表（需要 2.1.0 及以上），暂按通道选择。
+                  也可以在
+                  <router-link to="/nodes" class="inline-link">节点管理</router-link>
+                  中 OTA 升级固件后改用 GPIO 选择。
+                </template>
+                <template v-else-if="selectedNode">
+                  该节点还没有继电器通道，先去
+                  <router-link to="/nodes" class="inline-link">节点管理 → 编辑通道</router-link>
+                  添加。
+                </template>
+                <template v-else>先选节点，再选它的一路继电器通道。</template>
+              </span>
             </label>
           </template>
+          <div v-else-if="createForm.power_driver_type === 'local_gpio'" class="span-2">
+            <server-gpio-field
+              :gpiochip="createForm.power_local_gpiochip"
+              :line="createForm.power_local_line"
+              label="服务端 GPIO 引脚（可选）"
+              @change="chooseLocalPin"
+            />
+          </div>
           <label class="field span-2">
             <span>标签（逗号或空格分隔）</span>
             <n-input v-model:value="createForm.tagsText" placeholder="机房, 日常, 工位A" />
@@ -497,18 +607,13 @@ onMounted(() => {
         </div>
       </template>
     </n-modal>
-
-    <execute-action-modal
-      v-if="executeDialog.device"
-      v-model:show="executeDialog.show"
-      :device="executeDialog.device"
-      :action-name="executeDialog.actionName"
-      @executed="load(true)"
-    />
   </div>
 </template>
 
 <style scoped>
+.list-card {
+  padding: 16px 18px 8px;
+}
 .filters {
   display: flex;
   gap: 10px;
@@ -516,214 +621,135 @@ onMounted(() => {
   flex-wrap: wrap;
   flex: 1;
 }
-.device-card-grid {
+.device-rows {
+  margin-top: 14px;
+}
+.row-head,
+.device-row {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 16px;
-}
-.device-card {
-  position: relative;
-  overflow: hidden;
-  padding: 18px;
-  border: 1px solid var(--pd-border);
-  border-radius: 15px;
-  background:
-    linear-gradient(
-      155deg,
-      color-mix(in srgb, var(--pd-panel-solid) 96%, transparent),
-      color-mix(in srgb, var(--pd-panel-solid) 66%, transparent)
-    );
-  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.045);
-  display: flex;
-  flex-direction: column;
-  gap: 13px;
-  transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
-}
-.device-card::before {
-  content: '';
-  position: absolute;
-  inset: 0 0 auto;
-  height: 3px;
-  background: linear-gradient(90deg, var(--pd-accent), #38bdf8);
-}
-.device-card:hover {
-  transform: translateY(-2px);
-  border-color: color-mix(in srgb, var(--pd-accent) 34%, var(--pd-border));
-  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.08);
-}
-.device-card.disabled {
-  opacity: 0.72;
-}
-.device-card.disabled::before {
-  background: #94a3b8;
-}
-.device-head {
-  align-items: flex-start;
-}
-.device-head > div:first-child {
-  min-width: 0;
-  flex: 1;
-}
-.tag-list {
-  display: flex;
+  grid-template-columns: minmax(180px, 1.5fr) minmax(140px, 1.1fr) 100px 92px 130px minmax(190px, auto);
+  gap: 14px;
   align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
+  padding: 12px 6px;
 }
-.device-description {
-  min-height: 18px;
-  margin: 0;
+.row-head {
+  padding-top: 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--pd-border);
+  color: var(--pd-muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
 }
-.device-meta-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
+.device-row {
+  border-bottom: 1px solid var(--pd-border);
+  transition: background 0.14s ease;
 }
-.device-meta-grid > div {
+.device-row:last-child {
+  border-bottom: 0;
+}
+.device-row:hover {
+  background: color-mix(in srgb, var(--pd-accent-soft) 55%, transparent);
+}
+.device-row.disabled {
+  opacity: 0.66;
+}
+.cell {
   min-width: 0;
-  padding: 10px 11px;
-  border: 1px solid color-mix(in srgb, var(--pd-border) 70%, transparent);
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--pd-bg) 62%, transparent);
+}
+.cell-device {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
-.device-meta-grid span,
-.device-meta-grid strong,
-.device-meta-grid small {
-  display: block;
+.cell-device .small-text {
   overflow: hidden;
   text-overflow: ellipsis;
-}
-.device-meta-grid span,
-.device-card-label {
-  color: var(--pd-muted);
-  font-size: 9px;
-  font-weight: 750;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-.device-meta-grid strong {
-  font-size: 12px;
-}
-.device-meta-grid small {
-  color: var(--pd-muted);
-  font-size: 10px;
-}
-.device-actions-block {
-  padding: 10px 11px;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--pd-bg) 42%, transparent);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.device-footer {
-  margin-top: auto;
-  padding-top: 13px;
-  border-top: 1px solid var(--pd-border);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.ok-text {
-  color: #10b981;
+  white-space: nowrap;
 }
 .name-link {
   padding: 0;
   border: 0;
-  color: var(--pd-text);
   background: transparent;
-  cursor: pointer;
-  font-size: 15px;
-  font-weight: 760;
-  line-height: 1.35;
+  color: var(--pd-text);
+  font-size: 14px;
+  font-weight: 700;
   text-align: left;
-  overflow-wrap: anywhere;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .name-link:hover {
   color: var(--pd-accent);
 }
-.quick-actions {
+.row-ops {
   display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
 }
-.mini-action {
-  min-height: 28px;
-  padding: 4px 10px;
-  border: 1px solid var(--pd-border);
-  border-radius: 999px;
-  color: var(--pd-text);
-  background: color-mix(in srgb, var(--pd-panel-solid) 72%, transparent);
-  cursor: pointer;
-  font-size: 11px;
-  font-weight: 650;
-  white-space: nowrap;
-  transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+.row-head .row-ops {
+  font-weight: 700;
 }
-.mini-action:hover:not(:disabled) {
-  border-color: var(--pd-accent);
-  background: var(--pd-accent-soft);
-  transform: translateY(-1px);
-}
-.mini-action.primary {
-  border-color: color-mix(in srgb, var(--pd-accent) 35%, var(--pd-border));
-  color: var(--pd-accent);
-  background: var(--pd-accent-soft);
-}
-.mini-action.error {
-  border-color: color-mix(in srgb, var(--pd-danger) 32%, var(--pd-border));
-  color: var(--pd-danger);
-  background: color-mix(in srgb, var(--pd-danger) 7%, transparent);
-}
-.mini-action:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-@media (max-width: 1280px) {
-  .device-card-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 14px;
+@media (max-width: 1080px) {
+  .row-head {
+    display: none;
   }
-}
-@media (max-width: 900px) {
-  .device-card-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .device-row {
+    grid-template-columns: 1fr auto;
+    grid-template-areas:
+      'device status'
+      'driver driver'
+      'meta meta'
+      'ops ops';
+    gap: 6px 10px;
+    padding: 14px 4px;
   }
-  .device-card {
-    padding: 16px;
+  .cell-device {
+    grid-area: device;
+  }
+  .device-row .cell:nth-child(2) {
+    grid-area: driver;
+  }
+  .device-row .cell:nth-child(3) {
+    grid-area: status;
+    justify-self: end;
+  }
+  .device-row .cell:nth-child(4) {
+    grid-area: meta;
+    display: none;
+  }
+  .device-row .cell:nth-child(5) {
+    display: none;
+  }
+  .row-ops {
+    grid-area: ops;
+    justify-content: flex-start;
+    padding-top: 4px;
   }
 }
 @media (max-width: 620px) {
-  .device-card-grid {
-    grid-template-columns: 1fr;
-    gap: 12px;
+  .list-card {
+    padding: 14px 14px 6px;
   }
-  .device-card {
-    padding: 16px 15px 15px;
-    border-radius: 14px;
-  }
-  .device-card:hover {
-    transform: none;
-  }
-  .device-actions-block {
-    padding: 9px 10px;
-  }
-  .mini-action {
-    min-height: 34px;
-    padding: 6px 12px;
-  }
-  .device-footer {
-    align-items: flex-start;
+  .row-ops {
+    flex-wrap: wrap;
   }
 }
-@media (max-width: 360px) {
-  .device-meta-grid {
-    grid-template-columns: 1fr;
-  }
+.field-hint {
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.55;
+}
+.inline-link {
+  color: var(--pd-accent);
+  text-decoration: none;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.inline-link:hover {
+  text-decoration: underline;
 }
 </style>

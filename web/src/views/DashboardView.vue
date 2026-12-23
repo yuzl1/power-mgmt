@@ -1,28 +1,25 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import {
-  NButton,
-  NProgress,
-  NSkeleton,
-  NTag,
-  useMessage,
-} from 'naive-ui'
+import { NButton, NSkeleton, useMessage } from 'naive-ui'
 import { api } from '@/api/client'
-import type {
-  Device,
-  DeviceAction,
-  NodeView,
-  SystemInfo,
-} from '@/api/types'
+import type { Device, DeviceAction, NodeView, OperationLog, SystemInfo } from '@/api/types'
 import ExecuteActionModal from '@/components/ExecuteActionModal.vue'
 import StatusTag from '@/components/StatusTag.vue'
+import { useAuthStore } from '@/stores/auth'
 import { useRealtimeStore } from '@/stores/realtime'
-import { ACTION_LABELS, DRIVER_LABELS, ACTION_OPTIONS } from '@/utils/catalog'
-import { formatBytes, formatDuration, formatTime } from '@/utils/format'
+import {
+  ACTION_LABELS,
+  ACTION_OPTIONS,
+  DRIVER_LABELS,
+  FORM_FACTOR_LABELS,
+  STATUS_LABELS,
+} from '@/utils/catalog'
+import { formatDuration, formatTime } from '@/utils/format'
 
 const router = useRouter()
 const message = useMessage()
+const auth = useAuthStore()
 const realtime = useRealtimeStore()
 
 const loading = ref(true)
@@ -30,6 +27,7 @@ const refreshing = ref(false)
 const systemInfo = ref<SystemInfo | null>(null)
 const devices = ref<Device[]>([])
 const nodes = ref<NodeView[]>([])
+const recentLogs = ref<OperationLog[]>([])
 const actionsByDevice = ref<Record<string, DeviceAction[]>>({})
 
 const executeDialog = reactive({
@@ -38,7 +36,12 @@ const executeDialog = reactive({
   actionName: '',
 })
 
-const enabledDevices = computed(() => devices.value.filter((device) => device.enabled))
+const sortedDevices = computed(() =>
+  [...devices.value].sort(
+    (left, right) => left.sort_order - right.sort_order || left.name.localeCompare(right.name),
+  ),
+)
+const enabledDevices = computed(() => sortedDevices.value.filter((device) => device.enabled))
 const onlineDevices = computed(
   () =>
     enabledDevices.value.filter((device) =>
@@ -51,20 +54,39 @@ const alertDevices = computed(
       ['error', 'transitioning'].includes(deviceStatus(device)),
     ).length,
 )
-const onlineNodes = computed(
-  () =>
-    nodes.value.filter((node) => {
-      const live = realtime.nodeStatuses[node.id]
-      return live ? live.online : node.online
-    }).length,
+const onlineNodes = computed(() => nodes.value.filter((node) => nodeOnline(node)).length)
+const offlineNodes = computed(() =>
+  nodes.value.filter((node) => node.enabled && !nodeOnline(node)),
 )
-const nodeOnlineRate = computed(() => {
-  if (nodes.value.length === 0) return 0
-  return Math.round((onlineNodes.value / nodes.value.length) * 100)
-})
+
+const summary = computed(() => [
+  {
+    label: '设备在线',
+    value: `${onlineDevices.value} / ${enabledDevices.value.length}`,
+    tone: onlineDevices.value === enabledDevices.value.length ? 'ok' : 'warn',
+  },
+  { label: '需关注', value: String(alertDevices.value), tone: alertDevices.value ? 'warn' : 'ok' },
+  {
+    label: '节点在线',
+    value: `${onlineNodes.value} / ${nodes.value.length}`,
+    tone: onlineNodes.value === nodes.value.length ? 'ok' : 'warn',
+  },
+  {
+    label: '服务运行',
+    value: systemInfo.value ? formatDuration(systemInfo.value.uptime_seconds) : '—',
+    tone: 'plain',
+  },
+])
+
+const actionOrder = ACTION_OPTIONS.map((action) => action.value)
 
 function deviceStatus(device: Device) {
   return realtime.deviceStatuses[device.id]?.status ?? device.status
+}
+
+function statusLabel(device: Device) {
+  const status = deviceStatus(device)
+  return STATUS_LABELS[status] ?? status
 }
 
 function nodeOnline(node: NodeView) {
@@ -79,22 +101,56 @@ function nodeIp(node: NodeView) {
   return realtime.nodeStatuses[node.id]?.ip_address ?? node.ip_address
 }
 
-function configuredActions(deviceId: string) {
-  return actionsByDevice.value[deviceId] ?? []
+function deviceSummary(device: Device) {
+  const parts = [FORM_FACTOR_LABELS[device.form_factor] ?? device.form_factor]
+  const driver = DRIVER_LABELS[device.power_driver_type] ?? device.power_driver_type
+  if (device.power_driver_type === 'esp32c3_node') {
+    const node = nodes.value.find((item) => item.id === device.power_node_id)
+    parts.push(`${node?.name ?? '未知节点'} · CH${device.power_channel ?? '?'}`)
+  } else {
+    parts.push(driver)
+  }
+  return parts.join(' · ')
+}
+
+function deviceActions(device: Device) {
+  const configured = (actionsByDevice.value[device.id] ?? []).filter((item) => item.enabled)
+  return configured.sort(
+    (left, right) => actionOrder.indexOf(left.action) - actionOrder.indexOf(right.action),
+  )
+}
+
+function actionTone(actionName: string) {
+  if (actionName === 'force_power_off') return 'danger'
+  if (actionName === 'power_off' || actionName === 'restart' || actionName === 'hard_reset')
+    return 'warn'
+  return 'primary'
+}
+
+function deviceName(id: string | null) {
+  if (!id) return '—'
+  return devices.value.find((device) => device.id === id)?.name ?? id
+}
+
+function logTitle(log: OperationLog) {
+  const action = ACTION_LABELS[log.action] ?? log.action
+  return `${action} · ${deviceName(log.device_id)}`
 }
 
 async function load(silent = false) {
   if (silent) refreshing.value = true
   else loading.value = true
   try {
-    const [info, deviceResult, nodeResult] = await Promise.all([
+    const [info, deviceResult, nodeResult, logResult] = await Promise.all([
       api.get<SystemInfo>('/system/info'),
       api.get<{ items: Device[]; total: number }>('/devices'),
       api.get<{ items: NodeView[]; total: number }>('/nodes'),
+      api.get<{ items: OperationLog[] }>('/logs?limit=6&offset=0'),
     ])
     systemInfo.value = info
     devices.value = deviceResult.items
     nodes.value = nodeResult.items
+    recentLogs.value = logResult.items
 
     const actionEntries = await Promise.all(
       deviceResult.items.map(async (device) => {
@@ -108,7 +164,7 @@ async function load(silent = false) {
     )
     actionsByDevice.value = Object.fromEntries(actionEntries)
   } catch (error) {
-    message.error(error instanceof Error ? error.message : '加载仪表盘失败')
+    message.error(error instanceof Error ? error.message : '加载控制台失败')
   } finally {
     loading.value = false
     refreshing.value = false
@@ -121,15 +177,19 @@ function openAction(device: Device, actionName: string) {
   executeDialog.show = true
 }
 
-function actionButtonType(actionName: string) {
-  if (actionName === 'force_power_off') return 'error'
-  if (actionName === 'power_off' || actionName === 'hard_reset') return 'warning'
-  if (actionName === 'power_on') return 'primary'
-  return 'default'
+function openCreate() {
+  void router.push({ path: '/devices', query: { create: '1' } })
 }
 
 watch(
   () => realtime.resyncVersion,
+  () => {
+    void load(true)
+  },
+)
+
+watch(
+  () => realtime.logVersion,
   () => {
     void load(true)
   },
@@ -142,191 +202,158 @@ onMounted(() => {
 
 <template>
   <div class="page">
-    <header class="page-header">
+    <header class="page-header dashboard-header">
       <div>
-        <h1 class="page-title">运行总览</h1>
-        <p class="page-subtitle">集中观察设备状态、节点心跳与最近控制事件</p>
+        <h1 class="page-title">控制台</h1>
+        <p class="page-subtitle">点一下就能控制设备；状态来自探测器与节点心跳</p>
       </div>
-      <n-button secondary :loading="refreshing" @click="load(true)">刷新数据</n-button>
+      <div class="row">
+        <n-button secondary :loading="refreshing" @click="load(true)">刷新</n-button>
+        <n-button v-if="auth.isAdmin" type="primary" @click="openCreate">＋ 新增设备</n-button>
+      </div>
     </header>
 
     <div v-if="loading" class="stack">
-      <div class="stat-grid">
-        <div v-for="index in 4" :key="index" class="pd-card stat-card">
-          <n-skeleton text :repeat="2" />
+      <div class="pd-card pd-card-pad"><n-skeleton text :repeat="2" /></div>
+      <div class="ctl-grid">
+        <div v-for="index in 4" :key="index" class="pd-card pd-card-pad">
+          <n-skeleton text :repeat="3" />
         </div>
       </div>
-      <div class="pd-card pd-card-pad"><n-skeleton text :repeat="5" /></div>
     </div>
 
-    <div v-else class="stack" style="gap: 20px">
-      <section class="stat-grid">
-        <article class="pd-card stat-card">
-          <div class="stat-label">受管设备</div>
-          <div class="stat-value">{{ devices.length }}</div>
-          <div class="stat-meta">{{ enabledDevices.length }} 台已启用 · {{ alertDevices }} 项需关注</div>
-        </article>
-        <article class="pd-card stat-card">
-          <div class="stat-label">在线 / 可达</div>
-          <div class="stat-value">{{ onlineDevices }}</div>
-          <div class="stat-meta">{{ enabledDevices.length ? Math.round((onlineDevices / enabledDevices.length) * 100) : 0 }}% 启用设备</div>
-        </article>
-        <article class="pd-card stat-card">
-          <div class="stat-label">ESP32-C3 节点</div>
-          <div class="stat-value">{{ onlineNodes }} / {{ nodes.length }}</div>
-          <div class="stat-meta">心跳在线率 {{ nodeOnlineRate }}%</div>
-        </article>
-        <article class="pd-card stat-card">
-          <div class="stat-label">服务运行</div>
-          <div class="stat-value">{{ systemInfo ? formatDuration(systemInfo.uptime_seconds) : '—' }}</div>
-          <div class="stat-meta">SQLite {{ systemInfo ? formatBytes(systemInfo.database_bytes) : '—' }} · v{{ systemInfo?.version }}</div>
-        </article>
+    <template v-else>
+      <section class="summary-bar pd-card">
+        <div v-for="item in summary" :key="item.label" class="summary-item">
+          <span>{{ item.label }}</span>
+          <strong :class="item.tone">{{ item.value }}</strong>
+        </div>
+        <div class="summary-item summary-hint">
+          <span>实时通道</span>
+          <strong :class="realtime.connected ? 'ok' : 'warn'">
+            {{ realtime.connected ? '已连接' : '未连接' }}
+          </strong>
+        </div>
       </section>
 
-      <section class="dashboard-grid">
-        <div class="pd-card pd-card-pad stack">
-          <div class="row-between">
+      <div class="dashboard-grid">
+        <section class="stack">
+          <div class="section-head">
             <div>
-              <h2 class="section-title">设备实时状态</h2>
-              <p class="section-subtitle">状态由多个探测器聚合，实时事件会覆盖最近一次轮询结果</p>
+              <h2 class="section-title">设备控制</h2>
+              <p class="section-subtitle">{{ enabledDevices.length }} 台已启用 · 按排序值展示</p>
             </div>
-            <n-button quaternary size="small" @click="router.push('/devices')">全部设备 →</n-button>
+            <n-button quaternary size="small" @click="router.push('/devices')">
+              管理设备 →
+            </n-button>
           </div>
 
-          <div v-if="devices.length === 0" class="empty-state">
-            尚未添加设备。先到“设备管理”创建设备并绑定执行驱动。
+          <div v-if="devices.length === 0" class="pd-card empty-onboarding">
+            <div class="onboarding-mark">＋</div>
+            <h3>还没有受管设备</h3>
+            <p>添加一台电脑，选择执行方式（鲁班猫本地 GPIO 或 ESP32-C3 节点），再配置开机、关机等动作。</p>
+            <n-button v-if="auth.isAdmin" type="primary" @click="openCreate">添加第一台设备</n-button>
           </div>
-          <div v-else class="device-grid">
+
+          <div v-else class="ctl-grid">
             <article
-              v-for="device in devices.slice(0, 12)"
+              v-for="device in sortedDevices"
               :key="device.id"
-              class="device-card"
-              :class="{ disabled: !device.enabled }"
+              class="ctl-card"
+              :class="[`is-${deviceStatus(device)}`, { disabled: !device.enabled }]"
             >
-              <div class="row-between">
-                <div class="device-identity" @click="router.push(`/devices/${device.id}`)">
+              <div class="ctl-head">
+                <span class="status-led" :class="deviceStatus(device)" />
+                <div class="ctl-title">
                   <strong>{{ device.name }}</strong>
-                  <span class="muted small-text">{{ device.description || '未填写描述' }}</span>
+                  <small>{{ deviceSummary(device) }}</small>
                 </div>
                 <status-tag :status="deviceStatus(device)" />
               </div>
 
-              <div class="row gap-sm">
-                <n-tag size="small" :bordered="false">{{ DRIVER_LABELS[device.power_driver_type] ?? device.power_driver_type }}</n-tag>
-                <span class="muted small-text">最后检测 {{ formatTime(device.last_status_at) }}</span>
-              </div>
-
-              <div v-if="configuredActions(device.id).length" class="quick-actions">
+              <div v-if="deviceActions(device).length" class="ctl-actions">
                 <button
-                  v-for="item in configuredActions(device.id).filter((action) => action.enabled)"
+                  v-for="item in deviceActions(device)"
                   :key="item.action"
                   type="button"
-                  class="quick-action"
-                  :class="actionButtonType(item.action)"
+                  class="ctl-btn"
+                  :class="actionTone(item.action)"
                   :disabled="!device.enabled"
                   @click="openAction(device, item.action)"
                 >
                   {{ ACTION_LABELS[item.action] ?? item.action }}
                 </button>
               </div>
-              <button
-                v-else
-                type="button"
-                class="configure-link"
-                @click="router.push(`/devices/${device.id}`)"
-              >
-                尚未配置动作，前往配置 →
-              </button>
+              <div v-else class="ctl-missing">
+                <span>尚未配置电源动作</span>
+                <button type="button" @click="router.push(`/devices/${device.id}`)">
+                  {{ auth.isAdmin ? '去配置 →' : '查看 →' }}
+                </button>
+              </div>
+
+              <div class="ctl-foot">
+                <span class="muted small-text">
+                  {{ device.enabled ? statusLabel(device) : '已禁用' }} · 检测
+                  {{ formatTime(device.last_status_at) }}
+                </span>
+                <button
+                  type="button"
+                  class="ctl-config"
+                  @click="router.push(`/devices/${device.id}`)"
+                >
+                  配置
+                </button>
+              </div>
             </article>
           </div>
-        </div>
+        </section>
 
         <aside class="stack">
-          <div class="pd-card pd-card-pad stack">
+          <section class="pd-card pd-card-pad stack side-card">
             <div class="row-between">
-              <div>
-                <h2 class="section-title">节点健康</h2>
-                <p class="section-subtitle">固件版本、心跳与在线设备</p>
-              </div>
-              <n-button quaternary size="small" @click="router.push('/nodes')">管理节点 →</n-button>
+              <h2 class="section-title">节点</h2>
+              <button class="link-btn" type="button" @click="router.push('/nodes')">
+                管理 →
+              </button>
             </div>
-
-            <div v-if="nodes.length === 0" class="empty-state">尚未注册 ESP32-C3 节点。</div>
-            <div v-for="node in nodes.slice(0, 6)" :key="node.id" class="node-row">
-              <div>
+            <div v-if="offlineNodes.length" class="side-warning">
+              {{ offlineNodes.length }} 个节点离线，绑定这些节点的设备暂时无法控制。
+            </div>
+            <div v-if="nodes.length === 0" class="side-empty">
+              尚未注册 ESP32-C3 节点。仅用本地 GPIO 时无需节点。
+            </div>
+            <div v-for="node in nodes" :key="node.id" class="side-row">
+              <span class="status-led small" :class="nodeOnline(node) ? 'online' : 'offline'" />
+              <div class="side-main">
                 <strong>{{ node.name }}</strong>
-                <div class="muted small-text">
-                  {{ nodeIp(node) || 'IP 未知' }} · 固件 {{ nodeFirmware(node) || '未知' }}
-                </div>
+                <small class="muted">{{ nodeIp(node) || 'IP 未知' }} · {{ nodeFirmware(node) || '固件未知' }}</small>
               </div>
-              <div class="node-state">
-                <span class="online-dot" :class="{ online: nodeOnline(node) }" />
+              <span class="side-state" :class="nodeOnline(node) ? 'ok' : 'warn'">
                 {{ nodeOnline(node) ? '在线' : '离线' }}
-              </div>
+              </span>
             </div>
-            <n-progress
-              v-if="nodes.length"
-              type="line"
-              :percentage="nodeOnlineRate"
-              :height="6"
-              :show-indicator="false"
-              :color="nodeOnlineRate === 100 ? '#0f766e' : '#d97706'"
-            />
-          </div>
+          </section>
 
-          <div class="pd-card pd-card-pad stack">
-            <div>
-              <h2 class="section-title">实时事件</h2>
-              <p class="section-subtitle">WebSocket 推送的设备、节点与日志变化</p>
+          <section class="pd-card pd-card-pad stack side-card">
+            <div class="row-between">
+              <h2 class="section-title">最近操作</h2>
+              <button class="link-btn" type="button" @click="router.push('/logs')">
+                全部 →
+              </button>
             </div>
-            <div v-if="realtime.recentEvents.length === 0" class="empty-state">
-              {{ realtime.connected ? '等待下一条事件…' : '实时通道尚未连接' }}
-            </div>
-            <div v-for="event in realtime.recentEvents.slice(0, 8)" :key="event.id" class="event-row">
-              <span class="event-dot" />
-              <div>
-                <div class="event-title">{{ event.type }}</div>
-                <div class="muted small-text">
-                  {{ formatTime(new Date(event.receivedAt).toISOString()) }}
-                  <template v-if="event.data.device_id"> · {{ event.data.device_id }}</template>
-                  <template v-if="event.data.node_id"> · {{ event.data.node_id }}</template>
-                </div>
+            <div v-if="recentLogs.length === 0" class="side-empty">还没有操作记录</div>
+            <div v-for="log in recentLogs" :key="log.id" class="side-row">
+              <span class="status-led small" :class="log.status === 'success' ? 'online' : log.status === 'failed' ? 'error' : 'unknown'" />
+              <div class="side-main">
+                <strong>{{ logTitle(log) }}</strong>
+                <small class="muted">{{ formatTime(log.start_time) }} · {{ log.trigger_source }}</small>
               </div>
+              <status-tag :status="log.status" />
             </div>
-          </div>
+          </section>
         </aside>
-      </section>
-
-      <section class="pd-card pd-card-pad">
-        <div class="row-between">
-          <div>
-            <h2 class="section-title">安全执行边界</h2>
-            <p class="section-subtitle">界面只编排动作；最终脉冲限制由驱动与节点固件共同执行</p>
-          </div>
-          <n-tag :type="systemInfo?.scripts_enabled ? 'warning' : 'success'" :bordered="false">
-            自定义脚本{{ systemInfo?.scripts_enabled ? '已开启' : '默认禁用' }}
-          </n-tag>
-        </div>
-        <div class="safety-strip">
-          <div>
-            <strong>短按开机</strong>
-            <span>默认 100～300 ms，任何异常都恢复常态电平</span>
-          </div>
-          <div>
-            <strong>正常关机 / 重启</strong>
-            <span>优先通过 SSH 系统命令执行</span>
-          </div>
-          <div>
-            <strong>强制关机</strong>
-            <span>4～6 秒长按，独立管理员权限</span>
-          </div>
-          <div>
-            <strong>状态判定</strong>
-            <span>POWER LED 仅表示硬件供电，不代表系统启动完成</span>
-          </div>
-        </div>
-      </section>
-    </div>
+      </div>
+    </template>
 
     <execute-action-modal
       v-if="executeDialog.device"
@@ -339,178 +366,344 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.dashboard-header {
+  margin-bottom: 18px;
+}
+.summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 28px;
+  padding: 14px 20px;
+  margin-bottom: 20px;
+}
+.summary-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 120px;
+}
+.summary-item span {
+  color: var(--pd-muted);
+  font-size: 12px;
+}
+.summary-item strong {
+  font-size: 16px;
+  font-weight: 750;
+  letter-spacing: -0.01em;
+}
+.summary-item strong.ok {
+  color: #059669;
+}
+.summary-item strong.warn {
+  color: #d97706;
+}
+.summary-hint {
+  margin-left: auto;
+}
 .dashboard-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.65fr) minmax(300px, 0.75fr);
-  gap: 18px;
+  grid-template-columns: minmax(0, 1fr) 330px;
+  gap: 20px;
   align-items: start;
 }
-.device-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+.section-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
   gap: 12px;
+  margin-bottom: 2px;
 }
-.device-card {
-  min-width: 0;
-  padding: 15px;
-  border: 1px solid var(--pd-border);
-  border-radius: 12px;
+.section-head .section-title,
+.section-head .section-subtitle {
+  margin: 0;
+}
+.ctl-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 14px;
+}
+.ctl-card {
+  position: relative;
   display: flex;
   flex-direction: column;
-  gap: 11px;
-  background: color-mix(in srgb, var(--pd-panel-solid) 72%, transparent);
+  gap: 14px;
+  padding: 18px;
+  border: 1px solid var(--pd-border);
+  border-radius: 15px;
+  background: var(--pd-panel);
+  box-shadow: var(--pd-shadow);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
-.device-card.disabled {
-  opacity: 0.68;
+.ctl-card:hover {
+  border-color: color-mix(in srgb, var(--pd-accent) 30%, var(--pd-border));
 }
-.device-identity {
+.ctl-card.disabled {
+  opacity: 0.62;
+}
+.ctl-card::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  height: 3px;
+  border-radius: 15px 15px 0 0;
+  background: #cbd5e1;
+}
+.ctl-card.is-online::before,
+.ctl-card.is-reachable::before {
+  background: linear-gradient(90deg, #10b981, #34d399);
+}
+.ctl-card.is-error::before {
+  background: #ef4444;
+}
+.ctl-card.is-transitioning::before {
+  background: #f59e0b;
+}
+.ctl-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.status-led {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: 0 0 9px;
+  background: #94a3b8;
+}
+.status-led.small {
+  width: 7px;
+  height: 7px;
+  flex-basis: 7px;
+}
+.status-led.online,
+.status-led.reachable {
+  background: #10b981;
+  box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.14);
+}
+.status-led.offline {
+  background: #94a3b8;
+}
+.status-led.error {
+  background: #ef4444;
+  box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.14);
+}
+.status-led.transitioning,
+.status-led.sleeping {
+  background: #f59e0b;
+}
+.ctl-title {
   min-width: 0;
+  flex: 1;
   display: flex;
   flex-direction: column;
   gap: 2px;
-  cursor: pointer;
 }
-.device-identity strong {
+.ctl-title strong {
+  font-size: 16px;
+  font-weight: 760;
+  letter-spacing: -0.01em;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.device-identity span {
+.ctl-title small {
+  color: var(--pd-muted);
+  font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.quick-actions {
+.ctl-actions {
   display: flex;
-  gap: 6px;
   flex-wrap: wrap;
+  gap: 8px;
 }
-.quick-action {
-  padding: 6px 10px;
+.ctl-btn {
+  min-height: 34px;
+  padding: 7px 15px;
+  border-radius: 10px;
   border: 1px solid var(--pd-border);
-  border-radius: 8px;
+  background: color-mix(in srgb, var(--pd-panel-solid) 80%, transparent);
   color: var(--pd-text);
-  background: transparent;
+  font-size: 13px;
+  font-weight: 680;
   cursor: pointer;
-  font-size: 12px;
-  font-weight: 650;
-  transition: transform 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+  transition: transform 0.12s ease, background 0.12s ease, border-color 0.12s ease;
 }
-.quick-action:hover:not(:disabled) {
+.ctl-btn:hover:not(:disabled) {
   transform: translateY(-1px);
-  border-color: var(--pd-accent);
   background: var(--pd-accent-soft);
-}
-.quick-action.primary {
+  border-color: var(--pd-accent);
   color: var(--pd-accent);
-  border-color: color-mix(in srgb, var(--pd-accent) 35%, transparent);
 }
-.quick-action.warning {
+.ctl-btn.primary {
+  background: var(--pd-accent-soft);
+  border-color: color-mix(in srgb, var(--pd-accent) 40%, transparent);
+  color: var(--pd-accent);
+}
+.ctl-btn.warn {
   color: #b45309;
-  border-color: rgba(217, 119, 6, 0.35);
+  border-color: rgba(217, 119, 6, 0.32);
 }
-.quick-action.error {
+.ctl-btn.danger {
   color: var(--pd-danger);
-  border-color: rgba(220, 38, 38, 0.32);
+  border-color: rgba(220, 38, 38, 0.3);
 }
-.quick-action:disabled {
+.ctl-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
-.configure-link {
-  padding: 0;
-  border: 0;
-  color: var(--pd-accent);
-  background: transparent;
-  text-align: left;
+.ctl-missing {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px dashed var(--pd-border);
+  border-radius: 10px;
+  color: var(--pd-muted);
   font-size: 12px;
-  cursor: pointer;
 }
-.node-row,
-.event-row {
+.ctl-missing button {
+  border: 0;
+  background: transparent;
+  color: var(--pd-accent);
+  cursor: pointer;
+  font-weight: 650;
+  font-size: 12px;
+}
+.ctl-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--pd-border);
+  margin-top: auto;
 }
-.node-row + .node-row,
-.event-row + .event-row {
+.ctl-config {
+  border: 0;
+  background: transparent;
+  color: var(--pd-muted);
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.ctl-config:hover {
+  color: var(--pd-accent);
+}
+.empty-onboarding {
+  padding: 42px 24px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.empty-onboarding h3 {
+  margin: 0;
+  font-size: 17px;
+}
+.empty-onboarding p {
+  margin: 0 0 8px;
+  max-width: 420px;
+  color: var(--pd-muted);
+  font-size: 13px;
+  line-height: 1.65;
+}
+.onboarding-mark {
+  width: 46px;
+  height: 46px;
+  border-radius: 14px;
+  display: grid;
+  place-items: center;
+  font-size: 22px;
+  color: var(--pd-accent);
+  background: var(--pd-accent-soft);
+}
+.side-card {
+  gap: 12px;
+}
+.side-warning {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  background: rgba(245, 158, 11, 0.08);
+  color: #b45309;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.side-empty {
+  color: var(--pd-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.side-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.side-row + .side-row {
   padding-top: 10px;
   border-top: 1px solid var(--pd-border);
 }
-.node-row strong {
-  font-size: 13px;
-}
-.node-state {
+.side-main {
+  min-width: 0;
+  flex: 1;
   display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--pd-muted);
-  font-size: 12px;
+  flex-direction: column;
+  gap: 2px;
+}
+.side-main strong {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
-.online-dot,
-.event-dot {
-  width: 8px;
-  height: 8px;
-  flex: 0 0 8px;
-  border-radius: 50%;
-  background: #94a3b8;
-}
-.online-dot.online {
-  background: #10b981;
-  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.14);
-}
-.event-row {
-  justify-content: flex-start;
-  align-items: flex-start;
-}
-.event-dot {
-  margin-top: 5px;
-  background: var(--pd-accent);
-}
-.event-title {
-  font-size: 12px;
-  font-weight: 700;
-  word-break: break-all;
-}
-.safety-strip {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-  margin-top: 16px;
-}
-.safety-strip > div {
-  padding: 13px;
-  border-radius: 10px;
-  border: 1px solid var(--pd-border);
-  background: color-mix(in srgb, var(--pd-panel-solid) 58%, transparent);
-}
-.safety-strip strong,
-.safety-strip span {
-  display: block;
-}
-.safety-strip strong {
-  margin-bottom: 4px;
-  font-size: 12px;
-}
-.safety-strip span {
-  color: var(--pd-muted);
+.side-main small {
   font-size: 11px;
-  line-height: 1.55;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-@media (max-width: 1120px) {
+.side-state {
+  font-size: 11px;
+  font-weight: 650;
+}
+.side-state.ok {
+  color: #059669;
+}
+.side-state.warn {
+  color: #d97706;
+}
+.link-btn {
+  border: 0;
+  background: transparent;
+  color: var(--pd-accent);
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+}
+@media (max-width: 1180px) {
   .dashboard-grid {
     grid-template-columns: 1fr;
   }
-  .safety-strip {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
 }
 @media (max-width: 700px) {
-  .device-grid,
-  .safety-strip {
+  .summary-item {
+    min-width: 96px;
+  }
+  .summary-hint {
+    margin-left: 0;
+  }
+  .ctl-grid {
     grid-template-columns: 1fr;
+  }
+  .ctl-btn {
+    min-height: 38px;
+    padding: 8px 14px;
+    flex: 1 1 auto;
   }
 }
 </style>

@@ -25,6 +25,7 @@ import type {
 import ActionConfigModal from '@/components/ActionConfigModal.vue'
 import ExecuteActionModal from '@/components/ExecuteActionModal.vue'
 import ProbeEditorModal from '@/components/ProbeEditorModal.vue'
+import ServerGpioField from '@/components/ServerGpioField.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useRealtimeStore } from '@/stores/realtime'
@@ -36,8 +37,9 @@ import {
   DRIVER_OPTIONS,
   FORM_FACTOR_OPTIONS,
   PROBE_LABELS,
+  STATUS_LABELS,
 } from '@/utils/catalog'
-import { formatDateTime, formatTime, prettyJson } from '@/utils/format'
+import { formatDateTime, formatTime } from '@/utils/format'
 
 const route = useRoute()
 const router = useRouter()
@@ -67,9 +69,13 @@ const form = reactive({
   power_driver_type: 'local_gpio',
   power_node_id: null as string | null,
   power_channel: null as number | null,
+  power_local_gpiochip: null as string | null,
+  power_local_line: null as number | null,
   reset_driver_type: '__none__',
   reset_node_id: null as string | null,
   reset_channel: null as number | null,
+  reset_local_gpiochip: null as string | null,
+  reset_local_line: null as number | null,
   pulse_ms: 150,
   active_level: 0,
   force_off_ms: 5000,
@@ -101,6 +107,33 @@ const liveStatusDetail = computed(() => {
   return realtime.deviceStatuses[device.value.id]?.detail ?? device.value.status_detail
 })
 const scriptsEnabled = computed(() => systemInfo.value?.scripts_enabled ?? false)
+
+function detailObject(value: unknown): Record<string, unknown> {
+  if (!value) return {}
+  if (typeof value === 'string') {
+    try {
+      return JSON.parse(value) as Record<string, unknown>
+    } catch {
+      return {}
+    }
+  }
+  return value as Record<string, unknown>
+}
+
+const statusProbeRows = computed(() => {
+  const detail = detailObject(liveStatusDetail.value)
+  const rows = Array.isArray(detail.probes) ? (detail.probes as Record<string, unknown>[]) : []
+  return rows
+    .filter((row) => row.enabled !== false)
+    .map((row) => ({
+      id: String(row.probe_id ?? row.name ?? Math.random()),
+      name: String(row.name || row.kind || '探测器'),
+      state: String(row.observed || 'unknown'),
+      latency: typeof row.latency_ms === 'number' ? row.latency_ms : null,
+      error: row.error ? String(row.error) : null,
+    }))
+})
+
 const powerNode = computed(() => nodes.value.find((node) => node.id === form.power_node_id))
 const resetNode = computed(() => nodes.value.find((node) => node.id === form.reset_node_id))
 const nodeOptions = computed(() =>
@@ -114,6 +147,7 @@ const resetChannelOptions = computed(() => channelOptionsFor(resetNode.value))
 const resetDriverOptions = [
   { label: '未配置独立复位绑定', value: '__none__' },
   { label: 'ESP32-C3 节点', value: 'esp32c3_node' },
+  { label: '服务端本机 GPIO（鲁班猫）', value: 'local_gpio' },
 ]
 
 function channelOptionsFor(node: NodeView | undefined) {
@@ -133,9 +167,13 @@ function populateForm(value: Device) {
   form.power_driver_type = value.power_driver_type
   form.power_node_id = value.power_node_id
   form.power_channel = value.power_channel
+  form.power_local_gpiochip = value.power_local_gpiochip ?? null
+  form.power_local_line = value.power_local_line ?? null
   form.reset_driver_type = value.reset_driver_type ?? '__none__'
   form.reset_node_id = value.reset_node_id
   form.reset_channel = value.reset_channel
+  form.reset_local_gpiochip = value.reset_local_gpiochip ?? null
+  form.reset_local_line = value.reset_local_line ?? null
   form.pulse_ms = value.pulse_ms
   form.active_level = value.active_level
   form.force_off_ms = value.force_off_ms
@@ -180,8 +218,22 @@ async function loadAll() {
   }
 }
 
+function choosePowerLocalPin(value: { gpiochip: string; line: number } | null) {
+  form.power_local_gpiochip = value?.gpiochip ?? null
+  form.power_local_line = value?.line ?? null
+}
+
+function chooseResetLocalPin(value: { gpiochip: string; line: number } | null) {
+  form.reset_local_gpiochip = value?.gpiochip ?? null
+  form.reset_local_line = value?.line ?? null
+}
+
 function choosePowerDriver(driver: string) {
   form.power_driver_type = driver
+  if (driver !== 'local_gpio') {
+    form.power_local_gpiochip = null
+    form.power_local_line = null
+  }
   if (driver === 'esp32c3_node') {
     const node =
       nodes.value.find((item) => item.id === form.power_node_id) ??
@@ -203,6 +255,10 @@ function choosePowerNode(nodeId: string) {
 
 function chooseResetDriver(driver: string) {
   form.reset_driver_type = driver
+  if (driver !== 'local_gpio') {
+    form.reset_local_gpiochip = null
+    form.reset_local_line = null
+  }
   if (driver === 'esp32c3_node') {
     const node =
       nodes.value.find((item) => item.id === form.reset_node_id) ??
@@ -239,6 +295,17 @@ async function saveDevice() {
     message.warning('ESP32-C3 复位驱动必须选择节点和通道')
     return
   }
+  const powerLocalSame =
+    form.power_driver_type === 'local_gpio' &&
+    form.reset_driver_type === 'local_gpio' &&
+    form.power_local_gpiochip !== null &&
+    form.power_local_gpiochip === form.reset_local_gpiochip &&
+    form.power_local_line !== null &&
+    form.power_local_line === form.reset_local_line
+  if (powerLocalSame) {
+    message.warning('电源和复位的服务端 GPIO 不能是同一根引脚')
+    return
+  }
   if (form.force_off_ms < 4000 || form.force_off_ms > 6000) {
     message.warning('强制关机长按必须在 4000～6000 ms 之间')
     return
@@ -271,13 +338,28 @@ async function saveDevice() {
       payload.power_node_id = form.power_node_id
       payload.power_channel = form.power_channel
     }
+    if (form.power_driver_type === 'local_gpio') {
+      payload.power_local_gpiochip = form.power_local_gpiochip
+      payload.power_local_line = form.power_local_line
+      payload.clear_power_local = form.power_local_gpiochip === null
+    } else {
+      payload.clear_power_local = true
+    }
     if (form.reset_driver_type === '__none__') {
       payload.clear_reset = true
+      payload.clear_reset_local = true
     } else if (form.reset_driver_type === 'esp32c3_node') {
       payload.reset_driver_type = form.reset_driver_type
       payload.reset_node_id = form.reset_node_id
       payload.reset_channel = form.reset_channel
       payload.clear_reset = false
+      payload.clear_reset_local = true
+    } else if (form.reset_driver_type === 'local_gpio') {
+      payload.reset_driver_type = 'local_gpio'
+      payload.clear_reset = false
+      payload.reset_local_gpiochip = form.reset_local_gpiochip
+      payload.reset_local_line = form.reset_local_line
+      payload.clear_reset_local = form.reset_local_gpiochip === null
     }
     const updated = await api.patch<Device>(`/devices/${deviceId.value}`, payload)
     await loadDetail(false)
@@ -419,6 +501,9 @@ watch(
 onMounted(() => {
   void loadAll()
 })
+function jumpTo(id: string) {
+  document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
 </script>
 
 <template>
@@ -445,7 +530,14 @@ onMounted(() => {
     </div>
 
     <div v-else class="stack" style="gap: 20px">
-      <section class="pd-card pd-card-pad stack">
+      <nav class="section-nav">
+        <button type="button" @click="jumpTo('sec-status')">实时状态</button>
+        <button type="button" @click="jumpTo('sec-base')">基础配置</button>
+        <button type="button" @click="jumpTo('sec-actions')">电源动作</button>
+        <button type="button" @click="jumpTo('sec-probes')">状态探测器</button>
+      </nav>
+
+      <section id="sec-status" class="pd-card pd-card-pad stack">
         <div class="row-between">
           <div>
             <h2 class="section-title">实时状态与聚合</h2>
@@ -465,11 +557,29 @@ onMounted(() => {
               </span>
             </div>
           </div>
-          <pre class="code-block detail-json">{{ prettyJson(liveStatusDetail) }}</pre>
+          <div class="probe-status-panel">
+            <template v-if="statusProbeRows.length">
+              <div v-for="row in statusProbeRows" :key="row.id" class="probe-status-row">
+                <span class="probe-dot" :class="row.state" />
+                <span class="probe-name">{{ row.name }}</span>
+                <span class="probe-state" :class="row.state">
+                  {{ STATUS_LABELS[row.state] ?? row.state }}
+                </span>
+                <span class="muted small-text probe-meta">
+                  <template v-if="row.error">{{ row.error }}</template>
+                  <template v-else-if="row.latency !== null">{{ row.latency }} ms</template>
+                  <template v-else>尚未检测</template>
+                </span>
+              </div>
+            </template>
+            <span v-else class="muted small-text">
+              还没有探测器结果。添加探测器并等待一轮检测后，这里会显示每个探测器看到的实时状态。
+            </span>
+          </div>
         </div>
       </section>
 
-      <section class="pd-card pd-card-pad stack">
+      <section id="sec-base" class="pd-card pd-card-pad stack">
         <div class="row-between">
           <div>
             <h2 class="section-title">基础配置</h2>
@@ -566,6 +676,15 @@ onMounted(() => {
               />
             </label>
           </template>
+          <div v-if="form.power_driver_type === 'local_gpio'" class="span-2">
+            <server-gpio-field
+              :gpiochip="form.power_local_gpiochip"
+              :line="form.power_local_line"
+              :device-id="device?.id"
+              label="电源键服务端 GPIO（鲁班猫本机，可选）"
+              @change="choosePowerLocalPin"
+            />
+          </div>
           <label class="field">
             <span>基础复位绑定</span>
             <n-select
@@ -594,6 +713,15 @@ onMounted(() => {
               />
             </label>
           </template>
+          <div v-if="form.reset_driver_type === 'local_gpio'" class="span-2">
+            <server-gpio-field
+              :gpiochip="form.reset_local_gpiochip"
+              :line="form.reset_local_line"
+              :device-id="device?.id"
+              label="复位键服务端 GPIO（鲁班猫本机，可选，不能与电源键同引脚）"
+              @change="chooseResetLocalPin"
+            />
+          </div>
           <label class="field">
             <span>默认短脉冲 (ms)</span>
             <n-input-number v-model:value="form.pulse_ms" :min="10" :max="1000" :disabled="!auth.isAdmin" />
@@ -619,7 +747,7 @@ onMounted(() => {
         </div>
       </section>
 
-      <section class="pd-card pd-card-pad stack">
+      <section id="sec-actions" class="pd-card pd-card-pad stack">
         <div>
           <h2 class="section-title">电源动作</h2>
           <p class="section-subtitle">开机、关机、重启、强制关机和硬件复位互相独立，可各自组合多驱动步骤</p>
@@ -699,7 +827,7 @@ onMounted(() => {
         </div>
       </section>
 
-      <section class="pd-card pd-card-pad stack">
+      <section id="sec-probes" class="pd-card pd-card-pad stack">
         <div class="row-between">
           <div>
             <h2 class="section-title">状态探测器</h2>
@@ -838,6 +966,37 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.section-nav {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  position: sticky;
+  top: 72px;
+  z-index: 6;
+  padding: 8px;
+  border-radius: 12px;
+  border: 1px solid var(--pd-border);
+  background: color-mix(in srgb, var(--pd-bg) 88%, transparent);
+  backdrop-filter: blur(12px);
+}
+.section-nav button {
+  border: 0;
+  background: transparent;
+  color: var(--pd-muted);
+  padding: 7px 13px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.section-nav button:hover {
+  color: var(--pd-accent);
+  background: var(--pd-accent-soft);
+}
+#sec-status, #sec-base, #sec-actions, #sec-probes {
+  scroll-margin-top: 140px;
+}
+
 .back-link {
   margin-bottom: 10px;
   padding: 0;
@@ -861,6 +1020,71 @@ onMounted(() => {
 }
 .detail-json {
   max-height: 180px;
+}
+.probe-status-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--pd-border);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--pd-panel-solid) 65%, transparent);
+  min-height: 74px;
+  justify-content: center;
+}
+.probe-status-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.probe-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  border-radius: 50%;
+  background: #94a3b8;
+}
+.probe-dot.online,
+.probe-dot.reachable {
+  background: #10b981;
+}
+.probe-dot.offline {
+  background: #94a3b8;
+}
+.probe-dot.sleeping {
+  background: #f59e0b;
+}
+.probe-dot.error {
+  background: #ef4444;
+}
+.probe-name {
+  font-size: 13px;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.probe-state {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--pd-muted);
+}
+.probe-state.online,
+.probe-state.reachable {
+  color: #059669;
+}
+.probe-state.error {
+  color: var(--pd-danger);
+}
+.probe-state.sleeping {
+  color: #d97706;
+}
+.probe-meta {
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .action-grid {
   display: grid;

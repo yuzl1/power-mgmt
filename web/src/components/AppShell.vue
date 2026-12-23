@@ -32,18 +32,13 @@ const savingPassword = ref(false)
 
 const navItems = computed(() => {
   const items = [
-    { to: '/', label: '仪表盘', icon: '▦', exact: true },
-    { to: '/devices', label: '设备管理', icon: '▣' },
-    { to: '/nodes', label: 'ESP32-C3 节点', icon: '◈' },
-    { to: '/topology', label: '网络与引脚拓扑', icon: '⌘' },
+    { to: '/', label: '控制台', icon: '▦', exact: true },
+    { to: '/devices', label: '设备', icon: '▣' },
+    { to: '/nodes', label: '节点', icon: '◈' },
     { to: '/logs', label: '操作日志', icon: '☰' },
   ]
   if (auth.isAdmin) {
-    items.push(
-      { to: '/settings', label: '系统设置', icon: '⚙' },
-      { to: '/users', label: '用户管理', icon: '◎' },
-      { to: '/secrets', label: '机密管理', icon: '◇' },
-    )
+    items.push({ to: '/settings', label: '系统设置', icon: '⚙' })
   }
   return items
 })

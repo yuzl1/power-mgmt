@@ -359,6 +359,29 @@ void appendChannelStatus(JsonArray channels) {
   }
 }
 
+void appendGpioCapabilities(JsonArray gpios) {
+  const std::vector<ChannelSnapshot> channelSnapshots = g_relays.snapshot();
+  for (const GpioCapability& capability : gpioCapabilities()) {
+    JsonObject item = gpios.add<JsonObject>();
+    item["gpio"] = capability.gpio;
+    item["usable"] = capability.usable;
+    item["reserved"] = capability.reserved;
+    item["note"] = capability.note;
+    int channelIndex = -1;
+    for (const ChannelSnapshot& channel : channelSnapshots) {
+      if (channel.gpio == capability.gpio) {
+        channelIndex = static_cast<int>(channel.channel);
+        break;
+      }
+    }
+    if (channelIndex >= 0) {
+      item["channel"] = channelIndex;
+    } else {
+      item["channel"] = nullptr;
+    }
+  }
+}
+
 bool signedNodeHttpRequest(const String& method,
                            const String& path,
                            const String& token,
@@ -514,6 +537,7 @@ String nodeAnnounceBody() {
   document["rssi"] = WiFi.RSSI();
   document["uptime_ms"] = uptimeMs();
   appendChannelStatus(document["channels"].to<JsonArray>());
+  appendGpioCapabilities(document["gpios"].to<JsonArray>());
   JsonArray ports = document["ports"].to<JsonArray>();
   JsonObject httpPort = ports.add<JsonObject>();
   httpPort["port"] = 80;

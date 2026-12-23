@@ -144,6 +144,8 @@ impl NodeMonitor {
                 let rssi = status.rssi.map(i64::from);
                 let ports_json =
                     serde_json::to_string(&status.ports).unwrap_or_else(|_| "[]".into());
+                let gpios_json =
+                    serde_json::to_string(&status.gpios).unwrap_or_else(|_| "[]".into());
                 self.store
                     .update_node_telemetry(
                         node_id,
@@ -154,6 +156,7 @@ impl NodeMonitor {
                         mac,
                         rssi,
                         &ports_json,
+                        &gpios_json,
                     )
                     .await?;
                 self.failures.remove(node_id);

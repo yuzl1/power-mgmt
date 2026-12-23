@@ -244,7 +244,7 @@ impl MockNode {
         let now = now_ms();
         let mut state = self.state.lock().expect("mock state lock");
         let started = state.started;
-        let channels = state
+        let channels: Vec<power_core::node_protocol::NodeChannelStatus> = state
             .channels
             .iter_mut()
             .map(|item| {
@@ -283,6 +283,19 @@ impl MockNode {
                 enabled: true,
                 timeout_ms: 10_000,
             }),
+            gpios: channels
+                .iter()
+                .enumerate()
+                .map(
+                    |(index, channel)| power_core::node_protocol::NodeGpioStatus {
+                        gpio: i64::from(channel.gpio.unwrap_or(index as u8)),
+                        usable: true,
+                        reserved: false,
+                        note: String::new(),
+                        channel: Some(channel.channel),
+                    },
+                )
+                .collect(),
             channels,
             ports: vec![power_core::node_protocol::NodePortStatus {
                 port: 80,

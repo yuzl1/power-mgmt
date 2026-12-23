@@ -16,16 +16,25 @@ use crate::AppState;
 const MAX_FIRMWARE_BYTES: usize = 1_310_720;
 const MAX_UPLOAD_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-pub fn firmware_router() -> Router<AppState> {
+/// Absolute routes, mounted at `/api/v1/firmware`. Both spellings are
+/// registered because browsers/clients send the trailing slash
+/// interchangeably and a nest with a `/` route only answers one of them.
+pub fn firmware_routes() -> Router<AppState> {
     Router::new()
         .route(
-            "/",
+            "/firmware",
             get(list_firmware)
                 .post(upload_firmware)
                 .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES)),
         )
-        .route("/{id}", axum::routing::delete(delete_firmware))
-        .route("/download/{token}", get(download_firmware))
+        .route(
+            "/firmware/",
+            get(list_firmware)
+                .post(upload_firmware)
+                .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES)),
+        )
+        .route("/firmware/{id}", axum::routing::delete(delete_firmware))
+        .route("/firmware/download/{token}", get(download_firmware))
 }
 
 async fn list_firmware(State(state): State<AppState>, _user: AuthUser) -> ApiResult<Json<Value>> {

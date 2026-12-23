@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use power_core::node_protocol::NodePortStatus;
+use power_core::node_protocol::{NodeGpioStatus, NodePortStatus};
 use power_store::models::{now_iso, Node, NodeChannel};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -18,6 +18,10 @@ const DHCP_CONFIDENCE: u8 = 90;
 const NODE_CONFIDENCE: u8 = 96;
 const STATIC_CONFIDENCE: u8 = 100;
 const MANUAL_ASSOCIATION_CONFIDENCE: u8 = 70;
+
+const RV06_BOARD: &str = "Luckfox Pico RV1106 (LubanCat RV06)";
+const RV06_PIN_NOTE: &str = "RV06 30-pin 引脚映射依据鲁班猫 RV06 引脚图与 SDK 设备树（rv1106g-lubancat-rv06.dts / rv1106-pinctrl.dtsi）；GPIO5 实为 PCA9535 I2C 扩展器（gpiochip5 line 8/9）。line_verified=true 表示本机 /sys/class/gpio 实测存在对应 gpiochip 与 line；执行前仍应在 gpioinfo 中确认该 line 未被其他驱动占用。";
+const RV06_LOGIC_NOTE: &str = "RV06 排针同时提供 3.3V（引脚 1、17）与 5V（引脚 2、4）电源轨，GND 为引脚 6、9、14、20、25、30。GPIO 逻辑电平为 3.3V：5V 只能给继电器模块线圈供电，严禁把 5V 接入 GPIO 或电脑主板；继电器触点侧必须保持无源干接点，电脑主板只接继电器 COM/NO。";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PeerCandidate {
@@ -1032,6 +1036,81 @@ fn esp32_pins() -> Vec<PinTemplate> {
     pins
 }
 
+/// Pin view for an ESP32-C3 node. Prefers the GPIO list the node reported in
+/// its status/heartbeat (firmware >= 2.1.0) and falls back to the static board
+/// layout for older firmware.
+struct NodePinView {
+    pin: Option<u8>,
+    label: String,
+    kind: &'static str,
+    function: String,
+    line: Option<i64>,
+}
+
+fn node_pin_views(node: &Node) -> Vec<NodePinView> {
+    let fixed = || {
+        vec![
+            NodePinView {
+                pin: None,
+                label: "5V".into(),
+                kind: "power",
+                function: "USB VBUS / 外部 5V 电源轨，非 GPIO".into(),
+                line: None,
+            },
+            NodePinView {
+                pin: None,
+                label: "GND".into(),
+                kind: "ground",
+                function: "输入侧地；禁止与电脑主板 GND 强制相连".into(),
+                line: None,
+            },
+            NodePinView {
+                pin: None,
+                label: "3V3".into(),
+                kind: "power",
+                function: "板载 LDO 3.3V 输出".into(),
+                line: None,
+            },
+        ]
+    };
+    let reported: Vec<NodeGpioStatus> = serde_json::from_str(&node.gpios_json).unwrap_or_default();
+    if reported.is_empty() {
+        return fixed()
+            .into_iter()
+            .chain(
+                esp32_pins()
+                    .into_iter()
+                    .filter(|pin| pin.line.is_some())
+                    .map(|pin| NodePinView {
+                        pin: pin.pin,
+                        label: pin.label.to_string(),
+                        kind: pin.kind,
+                        function: pin.function.to_string(),
+                        line: pin.line,
+                    }),
+            )
+            .collect();
+    }
+    fixed()
+        .into_iter()
+        .chain(reported.into_iter().map(|gpio| NodePinView {
+            pin: None,
+            label: format!("GPIO{}", gpio.gpio),
+            kind: if gpio.usable && !gpio.reserved {
+                "gpio"
+            } else {
+                "reserved"
+            },
+            function: if gpio.note.is_empty() {
+                "3.3V 逻辑 GPIO，禁止输入 5V".into()
+            } else {
+                gpio.note
+            },
+            line: Some(gpio.gpio),
+        }))
+        .collect()
+}
+
 fn pin_matches(pin: &PinTemplate, chip: &str, line: i64) -> bool {
     pin.line == Some(line)
         && pin
@@ -1307,7 +1386,6 @@ pub async fn build_topology(state: &AppState) -> ApiResult<Value> {
     let devices = state.service.store().list_devices().await?;
     let peers = resolve_network_peers(state, None).await;
     let rv_pins = rv06_pins();
-    let esp_pins = esp32_pins();
     let gpio_chips = probe_gpiochips();
     let node_map: HashMap<String, Node> = nodes
         .iter()
@@ -1327,6 +1405,45 @@ pub async fn build_topology(state: &AppState) -> ApiResult<Value> {
     let mut all_wol_macs: HashMap<String, Vec<String>> = HashMap::new();
 
     for device in &devices {
+        if device.power_driver_type == "local_gpio" {
+            for (slot, chip, line) in [
+                (
+                    "power",
+                    device.power_local_gpiochip.as_deref(),
+                    device.power_local_line,
+                ),
+                (
+                    "reset",
+                    device.reset_local_gpiochip.as_deref(),
+                    device.reset_local_line,
+                ),
+            ] {
+                let Some((chip, line)) = chip.zip(line) else {
+                    continue;
+                };
+                if rv_pins.iter().any(|pin| pin_matches(pin, chip, line)) {
+                    server_assignments
+                        .entry((normalize_gpiochip(chip), line))
+                        .or_default()
+                        .push(json!({
+                            "device_id": device.id,
+                            "device_name": device.name,
+                            "action": "device_binding",
+                            "slot": slot,
+                            "step": 0,
+                        }));
+                } else {
+                    unmapped_local.push(json!({
+                        "gpiochip": chip,
+                        "line": line,
+                        "device_id": device.id,
+                        "device_name": device.name,
+                        "action": "device_binding",
+                        "slot": slot,
+                    }));
+                }
+            }
+        }
         let actions = state
             .service
             .store()
@@ -1407,6 +1524,11 @@ pub async fn build_topology(state: &AppState) -> ApiResult<Value> {
                 json!({
                     "node_id": device.power_node_id,
                     "channel": device.power_channel,
+                })
+            } else if device.power_driver_type == "local_gpio" {
+                json!({
+                    "gpiochip": device.power_local_gpiochip,
+                    "line": device.power_local_line,
                 })
             } else {
                 json!({})
@@ -1538,13 +1660,14 @@ pub async fn build_topology(state: &AppState) -> ApiResult<Value> {
     let server_ports = collect_live_service_ports();
     let server = json!({
         "hostname": hostname(),
-        "board": "Luckfox Pico RV1106 (LubanCat RV06)",
+        "board": RV06_BOARD,
         "powerd_port": expected_powerd_port(),
         "ports": server_ports,
         "interfaces": network_interfaces(),
         "pins": server_pins,
         "gpio_chips": gpio_chips,
-        "pin_template_note": "RV06 30-pin 引脚映射依据鲁班猫 RV06 引脚图与 SDK 设备树（rv1106g-lubancat-rv06.dts / rv1106-pinctrl.dtsi）；GPIO5 实为 PCA9535 I2C 扩展器（gpiochip5 line 8/9）。line_verified=true 表示本机 /sys/class/gpio 实测存在对应 gpiochip 与 line；执行前仍应在 gpioinfo 中确认该 line 未被其他驱动占用。",
+        "pin_template_note": RV06_PIN_NOTE,
+        "logic_note": RV06_LOGIC_NOTE,
         "unmapped_local_gpios": unmapped_local,
     });
 
@@ -1555,8 +1678,8 @@ pub async fn build_topology(state: &AppState) -> ApiResult<Value> {
                 .iter()
                 .filter(|channel| channel.node_id == node.id)
                 .collect();
-            let pins: Vec<Value> = esp_pins
-                .iter()
+            let pins: Vec<Value> = node_pin_views(node)
+                .into_iter()
                 .map(|pin| {
                     let gpio = pin.line;
                     let mut assignments = gpio
@@ -1625,6 +1748,7 @@ pub async fn build_topology(state: &AppState) -> ApiResult<Value> {
                 "last_seen": node.last_seen,
                 "heartbeat_interval_ms": node.heartbeat_interval_ms,
                 "ports": default_node_ports(node, node.online),
+                "gpios": node.gpios_value(),
                 "pins": pins,
                 "channels": channels,
                 "board": "ESP32-C3 Super Mini",
@@ -1650,6 +1774,165 @@ pub async fn build_topology(state: &AppState) -> ApiResult<Value> {
             ],
             "hint": "推荐在路由器中为电脑 MAC 配置 DHCP 静态绑定；离线后 IP 可能过期，页面会显示来源、置信度和 stale 状态。"
         }
+    }))
+}
+
+/// Pin inventory for the server-side GPIO picker. Only scans the local pin
+/// template plus `local_gpio` device bindings and action steps, so editors can
+/// load it without paying for the full topology sweep.
+pub async fn build_server_gpio_pins(state: &AppState) -> ApiResult<Value> {
+    let rv_pins = rv06_pins();
+    let gpio_chips = probe_gpiochips();
+    let mut assignments: HashMap<(String, i64), Vec<Value>> = HashMap::new();
+    let mut unmapped: Vec<Value> = Vec::new();
+
+    let record = |rv_pins: &[PinTemplate],
+                  assignments: &mut HashMap<(String, i64), Vec<Value>>,
+                  unmapped: &mut Vec<Value>,
+                  chip: &str,
+                  line: i64,
+                  entry: Value| {
+        if rv_pins.iter().any(|pin| pin_matches(pin, chip, line)) {
+            assignments
+                .entry((normalize_gpiochip(chip), line))
+                .or_default()
+                .push(entry);
+        } else {
+            let mut fallback = entry;
+            if let Value::Object(ref mut map) = fallback {
+                map.insert("gpiochip".into(), json!(chip));
+                map.insert("line".into(), json!(line));
+            }
+            unmapped.push(fallback);
+        }
+    };
+
+    for device in state.service.store().list_devices().await? {
+        if device.power_driver_type == "local_gpio" {
+            if let (Some(chip), Some(line)) = (
+                device.power_local_gpiochip.as_deref(),
+                device.power_local_line,
+            ) {
+                record(
+                    &rv_pins,
+                    &mut assignments,
+                    &mut unmapped,
+                    chip,
+                    line,
+                    json!({
+                        "device_id": device.id,
+                        "device_name": device.name,
+                        "action": "device_binding",
+                        "slot": "power",
+                        "step": 0,
+                    }),
+                );
+            }
+        }
+        if device.reset_driver_type.as_deref() == Some("local_gpio") {
+            if let (Some(chip), Some(line)) = (
+                device.reset_local_gpiochip.as_deref(),
+                device.reset_local_line,
+            ) {
+                record(
+                    &rv_pins,
+                    &mut assignments,
+                    &mut unmapped,
+                    chip,
+                    line,
+                    json!({
+                        "device_id": device.id,
+                        "device_name": device.name,
+                        "action": "device_binding",
+                        "slot": "reset",
+                        "step": 0,
+                    }),
+                );
+            }
+        }
+        for action in state
+            .service
+            .store()
+            .list_device_actions(&device.id)
+            .await?
+        {
+            for step in &action.steps {
+                if step.driver_type != "local_gpio" {
+                    continue;
+                }
+                let cfg = step.config_value();
+                let (Some(chip), Some(line)) = (
+                    cfg.get("gpiochip").and_then(Value::as_str),
+                    cfg.get("line").and_then(Value::as_i64),
+                ) else {
+                    continue;
+                };
+                record(
+                    &rv_pins,
+                    &mut assignments,
+                    &mut unmapped,
+                    chip,
+                    line,
+                    json!({
+                        "device_id": device.id,
+                        "device_name": device.name,
+                        "action": action.action.action,
+                        "step": step.seq,
+                    }),
+                );
+            }
+        }
+    }
+
+    let pins: Vec<Value> = rv_pins
+        .iter()
+        .map(|pin| {
+            let owned_chip = pin.gpiochip.map(normalize_gpiochip);
+            let pin_assignments = pin
+                .line
+                .and_then(|line| {
+                    owned_chip
+                        .as_ref()
+                        .and_then(|chip| assignments.get(&(chip.clone(), line)))
+                })
+                .cloned()
+                .unwrap_or_default();
+            let status = if !pin_assignments.is_empty() {
+                "assigned"
+            } else {
+                match pin.kind {
+                    "power" | "ground" => "fixed",
+                    "function" => "available",
+                    _ => "free",
+                }
+            };
+            let (line_verified, chip_label) = match (pin.gpiochip, pin.line) {
+                (Some(chip), Some(line)) => verify_gpio_line(&gpio_chips, chip, line),
+                _ => (false, None),
+            };
+            json!({
+                "pin": pin.pin,
+                "label": pin.label,
+                "kind": pin.kind,
+                "function": pin.function,
+                "gpiochip": pin.gpiochip.map(|chip| format!("/dev/{}", normalize_gpiochip(chip))),
+                "line": pin.line,
+                "chip_label": chip_label,
+                "line_verified": line_verified,
+                "selectable": pin.line.is_some() && pin.kind == "gpio",
+                "status": status,
+                "assignments": pin_assignments,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "board": RV06_BOARD,
+        "pin_template_note": RV06_PIN_NOTE,
+        "logic_note": RV06_LOGIC_NOTE,
+        "gpio_chips": gpio_chips,
+        "pins": pins,
+        "unmapped_local_gpios": unmapped,
     }))
 }
 

@@ -1,4 +1,5 @@
 .DS_Store
+/.t3tmp/
 .env
 .env.*
 !.env.example

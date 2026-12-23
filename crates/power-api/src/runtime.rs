@@ -131,7 +131,17 @@ pub fn verify_signed_request(
 }
 
 pub fn default_firmware_dir() -> PathBuf {
-    std::env::var_os("POWERD_FIRMWARE_DIR")
+    if let Some(dir) = std::env::var_os("POWERD_FIRMWARE_DIR") {
+        return PathBuf::from(dir);
+    }
+    // Keep the firmware store next to the database so a relocated
+    // POWERD_DB (sandbox, non-root installs) does not try to write
+    // /var/lib/powerd, which is usually not writable by the caller.
+    let database = std::env::var_os("POWERD_DB")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/var/lib/powerd/firmware"))
+        .unwrap_or_else(|| PathBuf::from("/var/lib/powerd/powerd.db"));
+    match database.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("firmware"),
+        _ => PathBuf::from("/var/lib/powerd/firmware"),
+    }
 }

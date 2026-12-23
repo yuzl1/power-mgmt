@@ -15,7 +15,7 @@ const router = createRouter({
       path: '/',
       name: 'dashboard',
       component: () => import('@/views/DashboardView.vue'),
-      meta: { title: '仪表盘' },
+      meta: { title: '控制台' },
     },
     {
       path: '/devices',
@@ -33,7 +33,7 @@ const router = createRouter({
       path: '/nodes',
       name: 'nodes',
       component: () => import('@/views/NodesView.vue'),
-      meta: { title: 'ESP32-C3 节点' },
+      meta: { title: '节点管理' },
     },
     {
       path: '/topology',

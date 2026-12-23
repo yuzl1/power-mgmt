@@ -154,9 +154,15 @@ pub struct CreateDeviceRequest {
     pub power_driver_type: String,
     pub power_node_id: Option<String>,
     pub power_channel: Option<i64>,
+    pub power_gpio: Option<i64>,
+    pub power_local_gpiochip: Option<String>,
+    pub power_local_line: Option<i64>,
     pub reset_driver_type: Option<String>,
     pub reset_node_id: Option<String>,
     pub reset_channel: Option<i64>,
+    pub reset_gpio: Option<i64>,
+    pub reset_local_gpiochip: Option<String>,
+    pub reset_local_line: Option<i64>,
     #[serde(default = "default_pulse_ms")]
     pub pulse_ms: i64,
     #[serde(default)]
@@ -196,9 +202,15 @@ pub struct UpdateDeviceRequest {
     pub power_driver_type: Option<String>,
     pub power_node_id: Option<String>,
     pub power_channel: Option<i64>,
+    pub power_gpio: Option<i64>,
+    pub power_local_gpiochip: Option<String>,
+    pub power_local_line: Option<i64>,
     pub reset_driver_type: Option<String>,
     pub reset_node_id: Option<String>,
     pub reset_channel: Option<i64>,
+    pub reset_gpio: Option<i64>,
+    pub reset_local_gpiochip: Option<String>,
+    pub reset_local_line: Option<i64>,
     pub pulse_ms: Option<i64>,
     pub active_level: Option<i64>,
     pub force_off_ms: Option<i64>,
@@ -208,6 +220,10 @@ pub struct UpdateDeviceRequest {
     pub clear_reset: bool,
     #[serde(default)]
     pub clear_power_node: bool,
+    #[serde(default)]
+    pub clear_power_local: bool,
+    #[serde(default)]
+    pub clear_reset_local: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -360,6 +376,7 @@ pub struct NodeView {
     pub ip_source: String,
     pub ip_updated_at: Option<String>,
     pub ports: Value,
+    pub gpios: Value,
     pub channel_count: i64,
     pub max_pulse_ms: i64,
     pub heartbeat_interval_ms: i64,

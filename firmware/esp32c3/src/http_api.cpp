@@ -127,6 +127,7 @@ bool NodeHttpApi::begin(WebServer& server,
   server_->on("/reset/pulse", HTTP_POST, [this]() { handleResetPulse(); });
   server_->on("/force-off", HTTP_POST, [this]() { handleForceOff(); });
   server_->on("/relay/release", HTTP_POST, [this]() { handleRelease(); });
+  server_->on("/relay/config", HTTP_POST, [this]() { handleRelayConfig(); });
   server_->on("/wifi", HTTP_POST, [this]() { handleWifiUpdate(); });
   server_->on("/ota", HTTP_POST, [this]() { handleOtaStart(); });
   server_->on("/ota/status", HTTP_GET, [this]() { handleOtaStatus(); });
@@ -305,6 +306,27 @@ void NodeHttpApi::handleStatus() {
     item["pulses"] = channel.pulses;
     item["last_pulse_ms"] = channel.lastPulseMs;
     item["fault"] = channel.fault;
+  }
+  const std::vector<ChannelSnapshot> channelSnapshots = relays_->snapshot();
+  JsonArray gpioArray = document["gpios"].to<JsonArray>();
+  for (const GpioCapability& capability : gpioCapabilities()) {
+    JsonObject item = gpioArray.add<JsonObject>();
+    item["gpio"] = capability.gpio;
+    item["usable"] = capability.usable;
+    item["reserved"] = capability.reserved;
+    item["note"] = capability.note;
+    int channelIndex = -1;
+    for (const ChannelSnapshot& channel : channelSnapshots) {
+      if (channel.gpio == capability.gpio) {
+        channelIndex = static_cast<int>(channel.channel);
+        break;
+      }
+    }
+    if (channelIndex >= 0) {
+      item["channel"] = channelIndex;
+    } else {
+      item["channel"] = nullptr;
+    }
   }
   String payload;
   serializeJson(document, payload);
@@ -592,6 +614,114 @@ void NodeHttpApi::handleRelease() {
   String payload;
   serializeJson(reply, payload);
   sendJson(200, payload);
+}
+
+void NodeHttpApi::handleRelayConfig() {
+  if (server_ == nullptr || config_ == nullptr || relays_ == nullptr ||
+      replayGuard_ == nullptr) {
+    return;
+  }
+  String body;
+  bool tooLarge = false;
+  if (!readRequestBody(body, tooLarge)) {
+    if (tooLarge) {
+      sendError(413, "PAYLOAD_TOO_LARGE", "request body exceeds 4096 bytes");
+    }
+    return;
+  }
+  if (!authenticate("POST", "/relay/config", body, false)) {
+    return;
+  }
+  if (!config_->isEnrolled()) {
+    sendError(409,
+              "NODE_NOT_ENROLLED",
+              "relay configuration requires an enrolled node");
+    return;
+  }
+
+  JsonDocument document;
+  const DeserializationError parseError = deserializeJson(document, body);
+  if (parseError || !document.is<JsonObject>()) {
+    sendError(400, "INVALID_JSON", "invalid JSON request body");
+    return;
+  }
+  JsonObjectConst object = document.as<JsonObjectConst>();
+  JsonVariantConst confirmValue = object["confirm"];
+  if (!confirmValue.is<bool>() || !confirmValue.as<bool>()) {
+    sendError(400,
+              "CONFIRM_REQUIRED",
+              "confirm=true is required to rewrite the relay channel table");
+    return;
+  }
+  JsonVariantConst channelsValue = object["channels"];
+  if (!channelsValue.is<JsonArray>()) {
+    sendError(400, "INVALID_CHANNELS", "channels must be a JSON array");
+    return;
+  }
+  String channelsText;
+  serializeJson(channelsValue, channelsText);
+
+  std::vector<ChannelConfig> channels;
+  String error;
+  if (!parseChannelsJson(channelsText, channels, error)) {
+    sendError(422, "INVALID_CHANNELS", error.c_str());
+    return;
+  }
+  if (!validateChannelList(channels, error)) {
+    sendError(422, "INVALID_CHANNELS", error.c_str());
+    return;
+  }
+  if (relays_->anyBusy()) {
+    sendError(409,
+              "CHANNEL_BUSY",
+              "release all relays before rewriting the channel table");
+    return;
+  }
+  if (relays_->otaLocked()) {
+    sendError(409, "OTA_LOCKED", "relay configuration is locked during OTA");
+    return;
+  }
+  NodeConfig candidate = *config_;
+  candidate.channels = channels;
+  if (!validateNodeConfig(candidate, error)) {
+    sendError(422, "INVALID_CHANNELS", error.c_str());
+    return;
+  }
+
+  const std::vector<ChannelConfig> previous = config_->channels;
+  String relayError;
+  if (!relays_->begin(channels, relayError)) {
+    sendError(500, "RELAY_INIT_FAILED", relayError.c_str());
+    return;
+  }
+  String saveError;
+  if (!saveNodeConfig(candidate, saveError)) {
+    String rollbackError;
+    relays_->begin(previous, rollbackError);
+    sendError(500, "CONFIG_SAVE_FAILED", saveError.c_str());
+    return;
+  }
+  *config_ = candidate;
+
+  JsonDocument reply;
+  reply["ok"] = true;
+  reply["firmware"] = kFirmwareVersion;
+  JsonArray applied = reply["channels"].to<JsonArray>();
+  for (const ChannelConfig& channel : channels) {
+    JsonObject item = applied.add<JsonObject>();
+    item["channel"] = channel.channel;
+    item["gpio"] = channel.gpio;
+    item["name"] = channel.name;
+    item["idle_level"] = channel.idleLevel;
+    item["active_level"] = channel.activeLevel;
+    item["pulse_ms"] = channel.pulseMs;
+    item["max_pulse_ms"] = channel.maxPulseMs;
+  }
+  String payload;
+  serializeJson(reply, payload);
+  sendJson(200, payload);
+  Serial.printf("[relay] channel table replaced: %u channels\n",
+                static_cast<unsigned>(channels.size()));
 }
 
 bool NodeHttpApi::restartDue(uint32_t nowMs) const {

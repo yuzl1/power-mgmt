@@ -536,9 +536,9 @@ impl Store {
         sqlx::query(
             "INSERT INTO nodes (id, name, type, base_url, token_secret_id, force_token_secret_id, \
                allow_cidrs, online, last_seen, firmware_version, ip_address, mac_address, rssi, \
-               ip_source, ip_updated_at, ports_json, channel_count, max_pulse_ms, \
+               ip_source, ip_updated_at, ports_json, gpios_json, channel_count, max_pulse_ms, \
                heartbeat_interval_ms, tls_verify, tls_fingerprint, enabled, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&node.id)
         .bind(&node.name)
@@ -556,6 +556,7 @@ impl Store {
         .bind(&node.ip_source)
         .bind(&node.ip_updated_at)
         .bind(&node.ports_json)
+        .bind(&node.gpios_json)
         .bind(node.channel_count)
         .bind(node.max_pulse_ms)
         .bind(node.heartbeat_interval_ms)
@@ -573,7 +574,7 @@ impl Store {
         sqlx::query_as::<_, Node>(
             "SELECT id, name, type, base_url, token_secret_id, force_token_secret_id, allow_cidrs, \
                     online, last_seen, firmware_version, ip_address, mac_address, rssi, ip_source, \
-                    ip_updated_at, ports_json, channel_count, max_pulse_ms, heartbeat_interval_ms, \
+                    ip_updated_at, ports_json, gpios_json, channel_count, max_pulse_ms, heartbeat_interval_ms, \
                     tls_verify, tls_fingerprint, enabled, created_at, updated_at \
              FROM nodes WHERE id = ?",
         )
@@ -587,7 +588,7 @@ impl Store {
         sqlx::query_as::<_, Node>(
             "SELECT id, name, type, base_url, token_secret_id, force_token_secret_id, allow_cidrs, \
                     online, last_seen, firmware_version, ip_address, mac_address, rssi, ip_source, \
-                    ip_updated_at, ports_json, channel_count, max_pulse_ms, heartbeat_interval_ms, \
+                    ip_updated_at, ports_json, gpios_json, channel_count, max_pulse_ms, heartbeat_interval_ms, \
                     tls_verify, tls_fingerprint, enabled, created_at, updated_at \
              FROM nodes ORDER BY name COLLATE NOCASE",
         )
@@ -600,7 +601,7 @@ impl Store {
         sqlx::query_as::<_, Node>(
             "SELECT id, name, type, base_url, token_secret_id, force_token_secret_id, allow_cidrs, \
                     online, last_seen, firmware_version, ip_address, mac_address, rssi, ip_source, \
-                    ip_updated_at, ports_json, channel_count, max_pulse_ms, heartbeat_interval_ms, \
+                    ip_updated_at, ports_json, gpios_json, channel_count, max_pulse_ms, heartbeat_interval_ms, \
                     tls_verify, tls_fingerprint, enabled, created_at, updated_at \
              FROM nodes WHERE mac_address = ?",
         )
@@ -676,6 +677,7 @@ impl Store {
         mac_address: Option<&str>,
         rssi: Option<i64>,
         ports_json: &str,
+        gpios_json: &str,
     ) -> Result<(), StoreError> {
         sqlx::query(
             "UPDATE nodes SET online = ?, last_seen = ?, \
@@ -685,7 +687,9 @@ impl Store {
                rssi = COALESCE(?, rssi), \
                ip_source = CASE WHEN ? IS NOT NULL THEN 'heartbeat' ELSE ip_source END, \
                ip_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE ip_updated_at END, \
-               ports_json = ? WHERE id = ?",
+               ports_json = ?, \
+               gpios_json = CASE WHEN ? <> '[]' THEN ? ELSE gpios_json END \
+             WHERE id = ?",
         )
         .bind(online)
         .bind(seen_at)
@@ -697,6 +701,8 @@ impl Store {
         .bind(ip_address)
         .bind(seen_at)
         .bind(ports_json)
+        .bind(gpios_json)
+        .bind(gpios_json)
         .bind(id)
         .execute(&self.pool)
         .await?;
@@ -1049,10 +1055,11 @@ impl Store {
         sqlx::query(
             "INSERT INTO devices (id, name, description, form_factor, enabled, sort_order, tags, \
                power_driver_type, power_node_id, power_channel, reset_driver_type, reset_node_id, \
-               reset_channel, pulse_ms, active_level, force_off_ms, status, status_aggregation, \
+               reset_channel, power_local_gpiochip, power_local_line, reset_local_gpiochip, \
+               reset_local_line, pulse_ms, active_level, force_off_ms, status, status_aggregation, \
                status_aggregation_config, status_detail, last_status_at, last_online_at, \
                created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&device.id)
         .bind(&device.name)
@@ -1067,6 +1074,10 @@ impl Store {
         .bind(&device.reset_driver_type)
         .bind(&device.reset_node_id)
         .bind(device.reset_channel)
+        .bind(&device.power_local_gpiochip)
+        .bind(device.power_local_line)
+        .bind(&device.reset_local_gpiochip)
+        .bind(device.reset_local_line)
         .bind(device.pulse_ms)
         .bind(device.active_level)
         .bind(device.force_off_ms)
@@ -1087,7 +1098,8 @@ impl Store {
         sqlx::query_as::<_, Device>(
             "SELECT id, name, description, form_factor, enabled, sort_order, tags, \
                     power_driver_type, power_node_id, power_channel, reset_driver_type, reset_node_id, \
-                    reset_channel, pulse_ms, active_level, force_off_ms, status, status_aggregation, \
+                    reset_channel, power_local_gpiochip, power_local_line, reset_local_gpiochip, \
+                    reset_local_line, pulse_ms, active_level, force_off_ms, status, status_aggregation, \
                     status_aggregation_config, status_detail, last_status_at, last_online_at, \
                     created_at, updated_at \
              FROM devices WHERE id = ?",
@@ -1102,7 +1114,8 @@ impl Store {
         sqlx::query_as::<_, Device>(
             "SELECT id, name, description, form_factor, enabled, sort_order, tags, \
                     power_driver_type, power_node_id, power_channel, reset_driver_type, reset_node_id, \
-                    reset_channel, pulse_ms, active_level, force_off_ms, status, status_aggregation, \
+                    reset_channel, power_local_gpiochip, power_local_line, reset_local_gpiochip, \
+                    reset_local_line, pulse_ms, active_level, force_off_ms, status, status_aggregation, \
                     status_aggregation_config, status_detail, last_status_at, last_online_at, \
                     created_at, updated_at \
              FROM devices ORDER BY sort_order, name COLLATE NOCASE",
@@ -1117,7 +1130,9 @@ impl Store {
         let result = sqlx::query(
             "UPDATE devices SET name = ?, description = ?, form_factor = ?, enabled = ?, \
                sort_order = ?, tags = ?, power_driver_type = ?, power_node_id = ?, power_channel = ?, \
-               reset_driver_type = ?, reset_node_id = ?, reset_channel = ?, pulse_ms = ?, \
+               reset_driver_type = ?, reset_node_id = ?, reset_channel = ?, \
+               power_local_gpiochip = ?, power_local_line = ?, reset_local_gpiochip = ?, \
+               reset_local_line = ?, pulse_ms = ?, \
                active_level = ?, force_off_ms = ?, status_aggregation = ?, \
                status_aggregation_config = ?, updated_at = ? WHERE id = ?",
         )
@@ -1133,6 +1148,10 @@ impl Store {
         .bind(&device.reset_driver_type)
         .bind(&device.reset_node_id)
         .bind(device.reset_channel)
+        .bind(&device.power_local_gpiochip)
+        .bind(device.power_local_line)
+        .bind(&device.reset_local_gpiochip)
+        .bind(device.reset_local_line)
         .bind(device.pulse_ms)
         .bind(device.active_level)
         .bind(device.force_off_ms)
@@ -1723,6 +1742,10 @@ mod tests {
             reset_driver_type: None,
             reset_node_id: None,
             reset_channel: None,
+            power_local_gpiochip: None,
+            power_local_line: None,
+            reset_local_gpiochip: None,
+            reset_local_line: None,
             pulse_ms: 150,
             active_level: 0,
             force_off_ms: 5000,
@@ -1789,6 +1812,7 @@ mod tests {
             ip_source: "unknown".into(),
             ip_updated_at: None,
             ports_json: "[]".into(),
+            gpios_json: "[]".into(),
             channel_count: 1,
             max_pulse_ms: 1000,
             heartbeat_interval_ms: 5000,

@@ -109,11 +109,15 @@ function pinDisplay(pin: TopologyPin) {
 
 function assignmentSummary(assignments: TopologyAssignment[]) {
   if (!assignments.length) return []
-  return assignments.map((item) => {
+  const labels = assignments.map((item) => {
+    if (item.action === 'device_binding') {
+      return `${item.device_name}（${item.slot === 'reset' ? '复位' : '电源'}绑定）`
+    }
     const channel = item.channel !== undefined ? ` · CH${item.channel}` : ''
     const action = item.action === 'unassigned' ? '未绑定设备' : `${item.device_name} · ${item.action}${channel}`
     return action
   })
+  return labels.filter((item, index) => labels.indexOf(item) === index)
 }
 
 function deviceStatusType(status: string): 'success' | 'warning' | 'error' | 'info' | 'default' {
@@ -187,6 +191,7 @@ onUnmounted(() => {
   <div class="page">
     <header class="page-header">
       <div>
+        <router-link class="back-to-nodes" to="/nodes">← 返回节点</router-link>
         <h1 class="page-title">网络与引脚拓扑</h1>
         <p class="page-subtitle">
           查看服务端真实监听端口、ESP32-C3 节点、GPIO/继电器通道、对应电脑以及 Wi-Fi / 以太网状态
@@ -409,6 +414,9 @@ onUnmounted(() => {
           <h2 class="section-title">鲁班猫 RV06 30-pin 引脚图</h2>
           <p class="section-subtitle">{{ topology.server.pin_template_note }}</p>
         </div>
+        <n-alert v-if="topology.server.logic_note" type="warning" :show-icon="false" title="3.3V / 5V 电源轨与干接点">
+          {{ topology.server.logic_note }}
+        </n-alert>
         <n-alert type="info" title="引脚映射与实机校验">
           模板依据鲁班猫 RV06 引脚图与 SDK 设备树（<code>GPIO5</code> 为 PCA9535 I2C 扩展器）。
           <code>line_verified=true</code> 表示本机 <code>/sys/class/gpio</code> 实测存在对应 gpiochip 与 line。
@@ -625,6 +633,17 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.back-to-nodes {
+  display: inline-block;
+  margin-bottom: 6px;
+  color: var(--pd-muted);
+  font-size: 12px;
+  font-weight: 650;
+}
+.back-to-nodes:hover {
+  color: var(--pd-accent);
+}
+
 .port-card-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(245px, 1fr));

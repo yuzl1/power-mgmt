@@ -39,6 +39,7 @@ Environment:
   POWERD_MDNS_PORT         Port published in the mDNS SRV record
                            (default: actual POWERD_BIND port)
   POWERD_DB                SQLite database path (default /var/lib/powerd/powerd.db)
+  POWERD_FIRMWARE_DIR      OTA firmware store (default: firmware/ beside POWERD_DB)
   POWERD_MASTER_KEY_FILE   Secret encryption key file (0600)
   POWERD_JWT_KEY_FILE      JWT signing key file (0600)
   POWERD_ADMIN_USERNAME    Bootstrap administrator name when no users exist

@@ -10,12 +10,14 @@ import {
 } from 'naive-ui'
 import type { NodeView, SecretMeta } from '@/api/types'
 import JsonField from './JsonField.vue'
+import ServerGpioField from './ServerGpioField.vue'
 
 const props = defineProps<{
   driver: string
   modelValue: Record<string, any>
   nodes: NodeView[]
   secrets: SecretMeta[]
+  deviceId?: string | null
 }>()
 
 const emit = defineEmits<{ 'update:modelValue': [value: Record<string, any>] }>()
@@ -126,6 +128,14 @@ function optionalByteArray(key: string, text: string) {
   }
 }
 
+function applyServerGpio(value: { gpiochip: string; line: number } | null) {
+  if (!value) {
+    patch({ gpiochip: '', line: null })
+    return
+  }
+  patch({ gpiochip: value.gpiochip, line: value.line })
+}
+
 function levelOptions(forIdle = false) {
   return [
     { label: forIdle ? '低电平 (0) · 常态' : '低电平 (0) · 触发', value: 0 },
@@ -140,9 +150,15 @@ function levelOptions(forIdle = false) {
       <n-alert type="warning" :show-icon="false">
         使用 libgpiod 操作 gpiochip，不写死物理引脚。输出端必须接无源干接点，禁止与电脑主板共地。
       </n-alert>
+      <server-gpio-field
+        :gpiochip="config.gpiochip"
+        :line="config.line"
+        :device-id="deviceId"
+        @change="applyServerGpio"
+      />
       <div class="grid grid-2 field-grid">
         <label class="field">
-          <span>gpiochip</span>
+          <span>gpiochip（手动，通常由上方引脚选择自动填写）</span>
           <n-input
             :value="config.gpiochip"
             placeholder="/dev/gpiochip0"
@@ -150,7 +166,7 @@ function levelOptions(forIdle = false) {
           />
         </label>
         <label class="field">
-          <span>line</span>
+          <span>line（手动）</span>
           <n-input-number
             :value="config.line"
             :min="0"

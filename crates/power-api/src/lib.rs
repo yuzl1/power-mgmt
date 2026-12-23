@@ -25,7 +25,7 @@ pub use auth::AuthState;
 pub use error::{ApiError, ApiResult};
 pub use runtime::{default_firmware_dir, NodeOperationLocks, OtaDownloadStore, ReplayCache};
 
-use routes::{auth_router, devices_router, firmware_router, nodes_router, system_router, ws_route};
+use routes::{auth_router, devices_router, firmware_routes, nodes_router, system_router, ws_route};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -57,7 +57,7 @@ pub fn api_router() -> Router<AppState> {
         .nest("/auth", auth_router())
         .nest("/devices", devices_router())
         .nest("/nodes", nodes_router())
-        .nest("/firmware", firmware_router())
+        .merge(firmware_routes())
         .merge(system_router())
         .merge(ws_route())
         .fallback(api_not_found)

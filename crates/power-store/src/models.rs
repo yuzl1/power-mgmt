@@ -96,6 +96,7 @@ pub struct Node {
     pub ip_source: String,
     pub ip_updated_at: Option<String>,
     pub ports_json: String,
+    pub gpios_json: String,
     pub channel_count: i64,
     pub max_pulse_ms: i64,
     pub heartbeat_interval_ms: i64,
@@ -113,6 +114,10 @@ impl Node {
 
     pub fn ports_value(&self) -> Value {
         parse_json_text(&self.ports_json)
+    }
+
+    pub fn gpios_value(&self) -> Value {
+        parse_json_text(&self.gpios_json)
     }
 }
 
@@ -189,6 +194,10 @@ pub struct Device {
     pub reset_driver_type: Option<String>,
     pub reset_node_id: Option<String>,
     pub reset_channel: Option<i64>,
+    pub power_local_gpiochip: Option<String>,
+    pub power_local_line: Option<i64>,
+    pub reset_local_gpiochip: Option<String>,
+    pub reset_local_line: Option<i64>,
     pub pulse_ms: i64,
     pub active_level: i64,
     pub force_off_ms: i64,

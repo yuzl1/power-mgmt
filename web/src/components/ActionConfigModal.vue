@@ -83,9 +83,20 @@ function defaultDriverForAction() {
 
 function newStep(): EditableStep {
   const driver = defaultDriverForAction()
+  const config = defaultDriverConfig(driver, props.nodes)
+  if (driver === 'local_gpio') {
+    const [gpiochip, line] =
+      props.actionName === 'hard_reset'
+        ? [props.device.reset_local_gpiochip, props.device.reset_local_line]
+        : [props.device.power_local_gpiochip, props.device.power_local_line]
+    if (gpiochip && line !== null) {
+      config.gpiochip = gpiochip
+      config.line = line
+    }
+  }
   return {
     driver_type: driver,
-    config: defaultDriverConfig(driver, props.nodes),
+    config,
     wait_after_ms: 0,
     timeout_ms: 10000,
     continue_on_error: false,
@@ -313,6 +324,7 @@ function close() {
           :model-value="step.config"
           :nodes="nodes"
           :secrets="secrets"
+          :device-id="device.id"
           @update:model-value="(value) => (step.config = value)"
         />
 

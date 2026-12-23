@@ -12,6 +12,7 @@ import {
   useMessage,
 } from 'naive-ui'
 import { api } from '@/api/client'
+import AdminTabs from '@/components/AdminTabs.vue'
 
 interface SettingsPayload {
   values: Record<string, string>
@@ -187,6 +188,8 @@ onMounted(() => {
 
 <template>
   <div class="page">
+    <admin-tabs />
+
     <header class="page-header">
       <div>
         <h1 class="page-title">系统设置</h1>

@@ -14,6 +14,7 @@ import {
 import { api } from '@/api/client'
 import type { SecretMeta } from '@/api/types'
 import { formatDateTime } from '@/utils/format'
+import AdminTabs from '@/components/AdminTabs.vue'
 
 const message = useMessage()
 const dialog = useDialog()
@@ -166,6 +167,8 @@ onMounted(() => {
 
 <template>
   <div class="page">
+    <admin-tabs />
+
     <header class="page-header">
       <div>
         <h1 class="page-title">机密管理</h1>

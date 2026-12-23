@@ -24,6 +24,7 @@ pub fn system_router() -> Router<AppState> {
         .route("/health", get(health))
         .route("/time", get(server_time))
         .route("/system/info", get(system_info))
+        .route("/system/gpio-pins", get(gpio_pins))
         .route("/topology", get(topology))
         .route("/network/peers", get(network_peers))
         .route("/openapi.json", get(openapi))
@@ -135,6 +136,12 @@ struct NetworkPeersQuery {
 
 async fn topology(State(state): State<AppState>, _user: AuthUser) -> ApiResult<Json<Value>> {
     crate::network::build_topology(&state).await.map(Json)
+}
+
+async fn gpio_pins(State(state): State<AppState>, _user: AuthUser) -> ApiResult<Json<Value>> {
+    crate::network::build_server_gpio_pins(&state)
+        .await
+        .map(Json)
 }
 
 async fn network_peers(

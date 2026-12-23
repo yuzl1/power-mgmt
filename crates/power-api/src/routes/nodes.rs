@@ -15,8 +15,8 @@ use base64::Engine;
 use chrono::{Duration as ChronoDuration, Utc};
 use power_core::node_protocol::{
     generate_nonce, now_ms, sign_node_request, NodeAnnounceRequest, NodeEnrollRequest,
-    NodeEnrollResponse, NodeOtaRequest, NodeStatusResponse, RemoteWifiRequest, HEADER_NODE_ID,
-    HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
+    NodeEnrollResponse, NodeGpioStatus, NodeOtaRequest, NodeStatusResponse, RemoteWifiRequest,
+    HEADER_NODE_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
 };
 use power_store::models::{now_iso, EnrollmentToken, Node, NodeChannel, OtaJob};
 use rand::RngCore;
@@ -55,6 +55,7 @@ pub fn nodes_router() -> Router<AppState> {
         .route("/{id}/token/rotate", post(rotate_token))
         .route("/{id}/provisioning", get(provisioning))
         .route("/{id}/channels", put(put_channels))
+        .route("/{id}/channels/push", post(push_channels))
         .route("/{id}/channels/{channel}/test", post(test_relay))
         .route("/{id}/wifi", post(update_node_wifi))
         .route("/{id}/ota", post(start_ota))
@@ -266,6 +267,7 @@ async fn node_view(state: &AppState, node: &Node) -> ApiResult<NodeView> {
         ip_source: node.ip_source.clone(),
         ip_updated_at: node.ip_updated_at.clone(),
         ports: node.ports_value(),
+        gpios: node.gpios_value(),
         channel_count: node.channel_count,
         max_pulse_ms: node.max_pulse_ms,
         heartbeat_interval_ms: node.heartbeat_interval_ms,
@@ -379,6 +381,7 @@ async fn create_node(
         ip_source: "unknown".into(),
         ip_updated_at: None,
         ports_json: "[]".into(),
+        gpios_json: "[]".into(),
         channel_count,
         max_pulse_ms: payload.max_pulse_ms,
         heartbeat_interval_ms: payload.heartbeat_interval_ms,
@@ -639,19 +642,57 @@ async fn put_channels(
     ApiJson(input): ApiJson<Vec<ChannelInput>>,
 ) -> ApiResult<Json<Value>> {
     user.require_admin()?;
-    let _ = state.service.store().get_node(&id).await?;
+    let node = state.service.store().get_node(&id).await?;
     if input.is_empty() {
         return Err(ApiError::unprocessable(
             "at least one relay channel is required",
         ));
     }
     let channels = validate_channels(&input, true)?;
+    let existing = state.service.store().list_node_channels(&id).await?;
+    let devices = state.service.store().list_devices().await?;
+    for old in &existing {
+        if channels
+            .iter()
+            .any(|channel| channel.channel == old.channel)
+        {
+            continue;
+        }
+        let bound = devices.iter().find(|device| {
+            (device.power_driver_type == "esp32c3_node"
+                && device.power_node_id.as_deref() == Some(id.as_str())
+                && device.power_channel == Some(old.channel))
+                || (device.reset_driver_type.as_deref() == Some("esp32c3_node")
+                    && device.reset_node_id.as_deref() == Some(id.as_str())
+                    && device.reset_channel == Some(old.channel))
+        });
+        if let Some(device) = bound {
+            return Err(ApiError::conflict(format!(
+                "通道 CH{} 仍绑定设备「{}」，请先改绑或删除该设备",
+                old.channel, device.name
+            )));
+        }
+    }
+    let pushable = node.enabled
+        && node.online
+        && firmware_supports_relay_config(node.firmware_version.as_deref());
+    if pushable {
+        push_node_channels(&state, &node, &channels).await?;
+    }
     let stored = state
         .service
         .store()
         .replace_node_channels(&id, &channels)
         .await?;
-    Ok(Json(json!({"items": stored})))
+    Ok(Json(json!({
+        "items": stored,
+        "pushed": pushable,
+        "push_note": if pushable {
+            Value::Null
+        } else {
+            json!("节点离线或固件低于 2.1.0：配置已保存在控制端，节点上线后请点「下发通道」同步")
+        },
+    })))
 }
 
 async fn test_relay(
@@ -970,6 +1011,7 @@ async fn enroll_node(
             return Err(ApiError::forbidden("node is disabled"));
         }
         let ports_json = existing.ports_json.clone();
+        let gpios_json = existing.gpios_json.clone();
         state
             .service
             .store()
@@ -982,6 +1024,7 @@ async fn enroll_node(
                 Some(&mac),
                 payload.rssi.map(i64::from),
                 &ports_json,
+                &gpios_json,
             )
             .await?;
         state
@@ -1086,6 +1129,7 @@ async fn enroll_node(
         ip_source: "enrollment".into(),
         ip_updated_at: Some(now.clone()),
         ports_json: "[]".into(),
+        gpios_json: "[]".into(),
         channel_count,
         max_pulse_ms: 1000,
         heartbeat_interval_ms: 5000,
@@ -1180,6 +1224,7 @@ async fn announce_node(
     let now = now_iso();
     let firmware = (!payload.firmware.is_empty()).then_some(payload.firmware.as_str());
     let ports_json = serde_json::to_string(&payload.ports).unwrap_or_else(|_| "[]".into());
+    let gpios_json = serde_json::to_string(&payload.gpios).unwrap_or_else(|_| "[]".into());
     state
         .service
         .store()
@@ -1192,6 +1237,7 @@ async fn announce_node(
             mac.as_deref(),
             payload.rssi.map(i64::from),
             &ports_json,
+            &gpios_json,
         )
         .await?;
     if let (Some(new_ip), Some(updated_base_url)) = (
@@ -1325,6 +1371,170 @@ async fn signed_node_request(
         ));
     }
     Ok(value)
+}
+
+fn firmware_supports_relay_config(version: Option<&str>) -> bool {
+    let Some(version) = version else {
+        return false;
+    };
+    let mut parts = version.trim().trim_start_matches('v').split('.');
+    let major = parts
+        .next()
+        .and_then(|part| part.parse::<u32>().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|part| part.parse::<u32>().ok())
+        .unwrap_or(0);
+    (major, minor) >= (2, 1)
+}
+
+fn relay_config_payload(channels: &[NodeChannel]) -> Value {
+    json!({
+        "confirm": true,
+        "channels": channels
+            .iter()
+            .map(|channel| json!({
+                "channel": channel.channel,
+                "gpio": channel.gpio,
+                "name": channel.name,
+                "idle_level": channel.idle_level,
+                "active_level": channel.active_level,
+                "pulse_ms": channel.pulse_ms,
+                "max_pulse_ms": channel.max_pulse_ms,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+pub(crate) async fn push_node_channels(
+    state: &AppState,
+    node: &Node,
+    channels: &[NodeChannel],
+) -> ApiResult<()> {
+    if !node.online {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "node_offline",
+            format!("节点 {} 离线，无法下发通道配置", node.name),
+        ));
+    }
+    if !firmware_supports_relay_config(node.firmware_version.as_deref()) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "node_firmware_unsupported",
+            format!(
+                "节点 {} 固件 {} 不支持在线下发通道，请先在节点卡片中 OTA 升级到 2.1.0",
+                node.name,
+                node.firmware_version.as_deref().unwrap_or("未知")
+            ),
+        ));
+    }
+    if channels.is_empty() {
+        return Err(ApiError::unprocessable("至少需要一个继电器通道"));
+    }
+    let payload = relay_config_payload(channels);
+    let reply =
+        signed_node_request(state, node, "POST", "/relay/config", Some(&payload), 8_000).await?;
+    if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "node_rejected",
+            reply
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("节点拒绝通道配置")
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn reported_gpios(node: &Node) -> Vec<NodeGpioStatus> {
+    serde_json::from_str(&node.gpios_json).unwrap_or_default()
+}
+
+/// Resolve a GPIO the node reported as usable to a relay channel, allocating and
+/// pushing a new channel table when the GPIO is not wired to a channel yet.
+pub(crate) async fn ensure_node_channel_for_gpio(
+    state: &AppState,
+    node_id: &str,
+    gpio: i64,
+) -> ApiResult<i64> {
+    let node = state.service.store().get_node(node_id).await?;
+    if node.node_type != "esp32c3_node" {
+        return Err(ApiError::unprocessable(format!(
+            "节点 {} 不是 ESP32-C3 节点",
+            node.name
+        )));
+    }
+    if !node.enabled {
+        return Err(ApiError::conflict(format!("节点 {} 已禁用", node.name)));
+    }
+    let reported = reported_gpios(&node);
+    if reported.is_empty() {
+        return Err(ApiError::unprocessable(format!(
+            "节点 {} 尚未上报 GPIO 列表（需要固件 2.1.0 及以上并在线），请先 OTA 升级；也可以改用通道方式绑定",
+            node.name
+        )));
+    }
+    let capability = reported
+        .iter()
+        .find(|item| item.gpio == gpio)
+        .ok_or_else(|| ApiError::unprocessable(format!("GPIO{gpio} 不在节点上报的 GPIO 列表中")))?;
+    if !capability.usable || capability.reserved {
+        return Err(ApiError::unprocessable(format!(
+            "GPIO{gpio} 是保留引脚，不能接继电器通道：{}",
+            capability.note
+        )));
+    }
+    let channels = state.service.store().list_node_channels(node_id).await?;
+    if let Some(existing) = channels.iter().find(|channel| channel.gpio == Some(gpio)) {
+        return Ok(existing.channel);
+    }
+    let used: HashSet<i64> = channels.iter().map(|channel| channel.channel).collect();
+    let channel = (0..16)
+        .find(|candidate| !used.contains(candidate))
+        .ok_or_else(|| ApiError::unprocessable("节点通道已满（最多 16 路）"))?;
+    let mut updated = channels;
+    updated.push(NodeChannel {
+        node_id: node_id.to_string(),
+        channel,
+        name: format!("GPIO{gpio}"),
+        gpio: Some(gpio),
+        idle_level: 1,
+        active_level: 0,
+        pulse_ms: 150,
+        max_pulse_ms: 1000,
+    });
+    updated.sort_by_key(|item| item.channel);
+    push_node_channels(state, &node, &updated).await?;
+    state
+        .service
+        .store()
+        .replace_node_channels(node_id, &updated)
+        .await?;
+    Ok(channel)
+}
+
+async fn push_channels(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    user.require_admin()?;
+    let _guard = state.node_locks.lock(&id).await;
+    let node = state.service.store().get_node(&id).await?;
+    if !node.enabled {
+        return Err(ApiError::conflict("node is disabled"));
+    }
+    let channels = state.service.store().list_node_channels(&id).await?;
+    push_node_channels(&state, &node, &channels).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "node_id": id,
+        "channels": channels,
+    })))
 }
 
 async fn update_node_wifi(

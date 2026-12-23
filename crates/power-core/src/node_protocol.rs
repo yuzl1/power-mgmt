@@ -161,6 +161,20 @@ pub struct NodeChannelStatus {
     pub fault: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct NodeGpioStatus {
+    #[serde(default)]
+    pub gpio: i64,
+    #[serde(default)]
+    pub usable: bool,
+    #[serde(default)]
+    pub reserved: bool,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub channel: Option<u16>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NodeStatusResponse {
     #[serde(default)]
@@ -189,6 +203,8 @@ pub struct NodeStatusResponse {
     pub wdt: Option<WdtInfo>,
     #[serde(default)]
     pub channels: Vec<NodeChannelStatus>,
+    #[serde(default)]
+    pub gpios: Vec<NodeGpioStatus>,
     #[serde(default)]
     pub ports: Vec<NodePortStatus>,
 }
@@ -254,6 +270,8 @@ pub struct NodeAnnounceRequest {
     pub uptime_ms: u64,
     #[serde(default)]
     pub channels: Vec<NodeChannelStatus>,
+    #[serde(default)]
+    pub gpios: Vec<NodeGpioStatus>,
     #[serde(default)]
     pub ports: Vec<NodePortStatus>,
 }

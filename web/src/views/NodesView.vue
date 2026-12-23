@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import {
   NAlert,
   NButton,
+  NDropdown,
   NInput,
   NInputNumber,
   NModal,
@@ -10,9 +12,12 @@ import {
   NSkeleton,
   NSwitch,
   NTag,
+  NUpload,
+  NUploadDragger,
   useDialog,
   useMessage,
 } from 'naive-ui'
+import type { DropdownOption, UploadFileInfo, UploadInst } from 'naive-ui'
 import { api } from '@/api/client'
 import type {
   EnrollmentToken,
@@ -23,9 +28,13 @@ import type {
   NodeRuntimeStatus,
   NodeView,
   OtaStatusResponse,
+  TopologyPin,
+  TopologyResponse,
 } from '@/api/types'
+import LocalNodeCard from '@/components/LocalNodeCard.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useRealtimeStore } from '@/stores/realtime'
+import { ACTION_LABELS } from '@/utils/catalog'
 import { copyText, formatTime, prettyJson } from '@/utils/format'
 
 interface ChannelDraft {
@@ -45,6 +54,7 @@ interface RotateResponse {
   rotated_force_token: boolean
 }
 
+const router = useRouter()
 const message = useMessage()
 const dialog = useDialog()
 const auth = useAuthStore()
@@ -54,6 +64,9 @@ const loading = ref(true)
 const nodes = ref<NodeView[]>([])
 const enrollmentTokens = ref<EnrollmentToken[]>([])
 const loadingEnrollments = ref(false)
+const localTopology = ref<TopologyResponse | null>(null)
+const loadingLocalNode = ref(true)
+const localNodeError = ref('')
 const firmwareImages = ref<FirmwareImage[]>([])
 const query = ref('')
 const busyNodeId = ref<string | null>(null)
@@ -180,6 +193,127 @@ function isOnline(node: NodeView) {
   return realtime.nodeStatuses[node.id]?.online ?? node.online
 }
 
+const onlineCount = computed(() => nodes.value.filter((node) => isOnline(node)).length)
+const channelCount = computed(() =>
+  nodes.value.reduce((total, node) => total + node.channels.length, 0),
+)
+const activeTokenCount = computed(
+  () =>
+    enrollmentTokens.value.filter(
+      (token) => !token.revoked_at && token.use_count < token.max_uses,
+    ).length,
+)
+
+const topologyNodeMap = computed(
+  () => new Map((localTopology.value?.nodes ?? []).map((node) => [node.id, node])),
+)
+const expandedGpio = reactive(new Set<string>())
+
+function topologyNode(node: NodeView) {
+  return topologyNodeMap.value.get(node.id)
+}
+
+function nodePins(node: NodeView): TopologyPin[] {
+  const pins = topologyNode(node)?.pins ?? []
+  return pins.filter((pin) => pin.gpio !== null && pin.gpio !== undefined)
+}
+
+function nodeBusyPins(node: NodeView): TopologyPin[] {
+  return nodePins(node).filter(
+    (pin) => pin.status === 'assigned' || pin.status === 'channel_only',
+  )
+}
+
+function shownNodePins(node: NodeView) {
+  return expandedGpio.has(node.id) ? nodePins(node) : nodeBusyPins(node)
+}
+
+function toggleNodeGpio(node: NodeView) {
+  if (expandedGpio.has(node.id)) expandedGpio.delete(node.id)
+  else expandedGpio.add(node.id)
+}
+
+function pinStatusLabel(pin: TopologyPin) {
+  switch (pin.status) {
+    case 'assigned':
+      return '已绑定'
+    case 'channel_only':
+      return '仅通道'
+    default:
+      return pin.kind === 'reserved' ? '保留' : '空闲'
+  }
+}
+
+function pinStatusType(pin: TopologyPin): 'success' | 'warning' | 'error' | 'default' {
+  if (pin.status === 'assigned') return 'success'
+  if (pin.status === 'channel_only') return 'warning'
+  if (pin.kind === 'reserved') return 'error'
+  return 'default'
+}
+
+function pinUseText(pin: TopologyPin) {
+  if (!pin.assignments.length) return ''
+  return pin.assignments
+    .map((item) => {
+      if (item.action === 'unassigned') {
+        return `CH${item.channel ?? '?'} · 未绑定设备`
+      }
+      const channel = item.channel !== undefined ? ` · CH${item.channel}` : ''
+      return `${item.device_name} · ${ACTION_LABELS[item.action] ?? item.action}${channel}`
+    })
+    .join('；')
+}
+
+function nodeMenu(node: NodeView): DropdownOption[] {
+  const unreachable = !node.enabled || !isOnline(node)
+  const syncItem: DropdownOption = {
+    label: '同步通道',
+    key: 'sync',
+    disabled: busyNodeId.value === node.id,
+  }
+  if (!auth.isAdmin) return [syncItem]
+  return [
+    syncItem,
+    { label: '编辑通道', key: 'channels' },
+    { label: '下发通道', key: 'push', disabled: unreachable },
+    { label: '配网说明', key: 'provision' },
+    { label: '修改 Wi-Fi', key: 'wifi', disabled: unreachable },
+    { label: '轮换 Token', key: 'rotate' },
+    { label: 'OTA 升级', key: 'ota', disabled: unreachable },
+    { type: 'divider', key: 'divider' },
+    { label: '删除节点', key: 'delete' },
+  ]
+}
+
+function handleNodeMenu(key: string, node: NodeView) {
+  switch (key) {
+    case 'sync':
+      void syncNodeChannels(node)
+      break
+    case 'channels':
+      openChannelEditor(node)
+      break
+    case 'push':
+      void pushChannelsToNode(node)
+      break
+    case 'provision':
+      void openProvisioningReal(node)
+      break
+    case 'wifi':
+      openWifiModal(node)
+      break
+    case 'rotate':
+      openRotate(node)
+      break
+    case 'ota':
+      void openOta(node)
+      break
+    case 'delete':
+      deleteNode(node)
+      break
+  }
+}
+
 function firmwareOf(node: NodeView) {
   return realtime.nodeStatuses[node.id]?.firmware_version ?? node.firmware_version
 }
@@ -194,7 +328,12 @@ function newChannel(existing: ChannelDraft[]): ChannelDraft | null {
   let channel = 0
   while (channel <= 15 && usedChannels.has(channel)) channel += 1
   if (channel > 15) return null
-  const candidates = [4, 5, 6, 7, 10, 20, 21, 18, 19, 3, 2, 1, 0]
+  const reported = (channelModal.node?.gpios ?? [])
+    .filter((item) => item.usable && !item.reserved)
+    .map((item) => item.gpio)
+  const candidates = reported.length
+    ? reported
+    : [4, 5, 6, 7, 10, 20, 21, 18, 19, 3, 2, 1, 0]
   const gpio = candidates.find((item) => !usedGpios.has(item)) ?? null
   return {
     channel,
@@ -228,6 +367,19 @@ async function loadNodes(silent = false) {
     message.error(error instanceof Error ? error.message : '加载节点失败')
   } finally {
     loading.value = false
+  }
+}
+
+async function loadLocalNode(silent = false) {
+  if (!silent) loadingLocalNode.value = true
+  localNodeError.value = ''
+  try {
+    localTopology.value = await api.get<TopologyResponse>('/topology')
+  } catch (error) {
+    localNodeError.value =
+      error instanceof Error ? error.message : '加载本机 GPIO 失败'
+  } finally {
+    loadingLocalNode.value = false
   }
 }
 
@@ -317,7 +469,7 @@ function revokeEnrollmentToken(token: EnrollmentToken) {
 
 async function loadFirmwareImages() {
   try {
-    const result = await api.get<{ items: FirmwareImage[] }>('/firmware/')
+    const result = await api.get<{ items: FirmwareImage[] }>('/firmware')
     firmwareImages.value = result.items
     if (!otaModal.firmwareId && result.items.length > 0) {
       otaModal.firmwareId = result.items[0].id
@@ -327,13 +479,31 @@ async function loadFirmwareImages() {
   }
 }
 
-function handleFirmwareFile(event: Event) {
-  const input = event.target as HTMLInputElement
-  otaModal.uploadFile = input.files?.[0] ?? null
-  if (otaModal.uploadFile && !otaModal.uploadVersion.trim()) {
-    const match = otaModal.uploadFile.name.match(/(\d+\.\d+\.\d+)/)
+const firmwareUploadRef = ref<UploadInst | null>(null)
+
+function handleFirmwareUploadChange(options: { fileList: UploadFileInfo[] }) {
+  const latest = options.fileList[options.fileList.length - 1]
+  const file = latest?.file ?? null
+  if (!file) {
+    otaModal.uploadFile = null
+    return
+  }
+  if (!file.name.toLowerCase().endsWith('.bin')) {
+    message.warning('请选择 .bin 格式的固件镜像')
+    otaModal.uploadFile = null
+    firmwareUploadRef.value?.clear()
+    return
+  }
+  otaModal.uploadFile = file
+  if (!otaModal.uploadVersion.trim()) {
+    const match = file.name.match(/(\d+\.\d+\.\d+)/)
     otaModal.uploadVersion = match ? match[1] : ''
   }
+}
+
+function clearFirmwareFile() {
+  otaModal.uploadFile = null
+  firmwareUploadRef.value?.clear()
 }
 
 async function uploadFirmware() {
@@ -351,11 +521,12 @@ async function uploadFirmware() {
     form.append('version', otaModal.uploadVersion.trim())
     form.append('notes', otaModal.uploadNotes.trim())
     form.append('file', otaModal.uploadFile)
-    const created = await api.post<FirmwareImage>('/firmware/', form)
+    const created = await api.post<FirmwareImage>('/firmware', form)
     otaModal.firmwareId = created.id
     otaModal.uploadFile = null
     otaModal.uploadVersion = ''
     otaModal.uploadNotes = ''
+    firmwareUploadRef.value?.clear()
     message.success(`固件 ${created.version} 已上传`)
     await loadFirmwareImages()
   } catch (error) {
@@ -640,14 +811,34 @@ async function saveChannels() {
   }
   savingChannels.value = true
   try {
-    await api.put(`/nodes/${channelModal.node.id}/channels`, channelDrafts.value)
-    message.success('通道配置已保存')
+    const result = await api.put<{ items: unknown[]; pushed?: boolean; push_note?: string | null }>(
+      `/nodes/${channelModal.node.id}/channels`,
+      channelDrafts.value,
+    )
+    if (result.pushed === false && result.push_note) {
+      message.warning(result.push_note, { duration: 6000 })
+    } else {
+      message.success('通道配置已保存并下发到节点')
+    }
     channelModal.show = false
     await loadNodes(true)
   } catch (error) {
     message.error(error instanceof Error ? error.message : '保存通道失败')
   } finally {
     savingChannels.value = false
+  }
+}
+
+async function pushChannelsToNode(node: NodeView) {
+  busyNodeId.value = node.id
+  try {
+    await api.post(`/nodes/${node.id}/channels/push`)
+    message.success(`通道配置已下发到节点 ${node.name}`)
+    await loadNodes(true)
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '下发通道失败')
+  } finally {
+    busyNodeId.value = null
   }
 }
 
@@ -823,6 +1014,7 @@ async function openOta(node: NodeView) {
   otaModal.uploadFile = null
   otaModal.uploadVersion = ''
   otaModal.uploadNotes = ''
+  firmwareUploadRef.value?.clear()
   try {
     await Promise.all([loadFirmwareImages(), refreshOtaStatus()])
     startOtaPolling()
@@ -901,286 +1093,328 @@ watch(
   () => realtime.resyncVersion,
   () => {
     void loadNodes(true)
+    void loadLocalNode(true)
     if (auth.isAdmin) void loadEnrollmentTokens()
   },
 )
 
 onMounted(() => {
   void loadNodes()
+  void loadLocalNode()
   void loadEnrollmentTokens()
 })
 </script>
 
 <template>
-  <div class="page">
-    <header class="page-header">
+  <div class="page nodes-view">
+    <header class="page-header nodes-header">
       <div>
-        <h1 class="page-title">ESP32-C3 节点</h1>
-        <p class="page-subtitle">自动注册节点、管理通道与心跳、远程改 Wi-Fi、执行 OTA 固件升级</p>
+        <h1 class="page-title">节点管理</h1>
+        <p class="page-subtitle">本机 GPIO 与 ESP32-C3 节点的在线状态、通道和固件</p>
       </div>
-      <div v-if="auth.isAdmin" class="row">
-        <n-button secondary @click="openCreate">手动登记节点（兼容）</n-button>
-        <n-button type="primary" @click="openEnrollToken">＋ 创建自动注册令牌</n-button>
+      <div class="row">
+        <n-button quaternary @click="router.push('/topology')">引脚与端口拓扑 →</n-button>
+        <n-button v-if="auth.isAdmin" type="primary" @click="openEnrollToken">＋ 创建自动注册令牌</n-button>
       </div>
     </header>
 
-    <section class="safety-banner pd-card">
-      <div>
-        <strong>接线与供电约束</strong>
-        <p>
-          ESP32-C3 GPIO 为 3.3V 逻辑，禁止输入 5V；GPIO9 不分配给继电器。继电器输出端必须使用 COM/NO/NC
-          无源干接点，禁止向电脑主板 POWER SW/RESET SW 注入电压，禁止与主板强制共地。
-        </p>
+    <section class="summary-bar pd-card">
+      <div class="summary-item">
+        <span>本机节点</span>
+        <strong class="ok">在线</strong>
+      </div>
+      <div class="summary-item">
+        <span>ESP32-C3 节点</span>
+        <strong :class="onlineCount === nodes.length ? 'ok' : 'warn'">
+          {{ onlineCount }} / {{ nodes.length }}
+        </strong>
+      </div>
+      <div class="summary-item">
+        <span>继电器通道</span>
+        <strong>{{ channelCount }}</strong>
+      </div>
+      <div v-if="auth.isAdmin" class="summary-item">
+        <span>注册令牌</span>
+        <strong>{{ activeTokenCount }} 可用</strong>
+      </div>
+      <div class="summary-item summary-hint">
+        <span>固件上传</span>
+        <strong>{{ firmwareImages.length }} 个可用</strong>
       </div>
     </section>
 
-    <section v-if="auth.isAdmin" class="pd-card pd-card-pad stack" style="margin-top: 16px">
-      <div class="row-between">
-        <div>
-          <h2 class="section-title">自动注册（推荐）</h2>
-          <p class="section-subtitle">
-            刷入固件后在节点本地管理页填写一次 Enrollment Token；节点联网后按 MAC 幂等注册，服务端自动生成独立 Node Token 与 Force Token，无需手动抄写二十份。
-          </p>
-        </div>
-        <n-button size="small" secondary :loading="loadingEnrollments" @click="loadEnrollmentTokens">
-          刷新令牌
-        </n-button>
-      </div>
-      <n-alert type="info" :show-icon="false">
-        配网流程：刷机 → 手机/电脑连接开放热点 <code>PowerNode-XXXXXX</code>（AP 无密码）→ 打开
-        <code>http://192.168.4.1/manage</code> → 输入设备管理员密码（默认
-        <code>admin</code>，生产构建建议覆盖宏）→ 点击“扫描附近 2.4GHz Wi-Fi”并点选 SSID 自动填入（密码手动输入），再填写服务端 URL、下面创建的一次性 Enrollment Token、节点名与通道 JSON。
-        联网后可通过 <code>http://powernode-xxxxxx.local/manage</code> 或节点 IP 管理；GPIO9 短按也可临时进入配网，不清除旧配置。
-      </n-alert>
-      <div v-if="enrollmentTokens.length === 0" class="muted small-text">
-        尚未创建自动注册令牌。点击右上角“创建自动注册令牌”即可。
-      </div>
-      <div v-else class="enrollment-card-grid">
-        <article
-          v-for="token in enrollmentTokens"
-          :key="token.id"
-          class="node-detail-card"
-          :class="{ 'muted-card': Boolean(token.revoked_at || token.use_count >= token.max_uses) }"
-        >
+    <details class="safety-fold">
+      <summary>接线与供电约束：GPIO 3.3V，继电器只用无源干接点</summary>
+      <p>
+        ESP32-C3 GPIO 为 3.3V 逻辑，禁止输入 5V；GPIO9 不分配给继电器。继电器输出端必须使用 COM/NO/NC
+        无源干接点，禁止向电脑主板 POWER SW/RESET SW 注入电压，禁止与主板强制共地。
+      </p>
+    </details>
+
+    <div class="nodes-grid" :class="{ 'no-aside': !auth.isAdmin }">
+      <section class="stack nodes-main">
+        <LocalNodeCard
+          :topology="localTopology"
+          :loading="loadingLocalNode"
+          :error="localNodeError"
+          @refresh="loadLocalNode()"
+        />
+
+        <section class="pd-card pd-card-pad stack nodes-panel">
+          <div class="nodes-panel-head">
+            <div>
+              <h2 class="section-title">ESP32-C3 节点</h2>
+              <p class="section-subtitle">
+                {{ filteredNodes.length }} / {{ nodes.length }} 个 · 状态来自心跳与实时通道
+              </p>
+            </div>
+            <n-input
+              v-model:value="query"
+              clearable
+              size="small"
+              placeholder="搜索名称、地址、IP 或固件"
+              style="width: min(260px, 100%)"
+            />
+          </div>
+
+          <div v-if="loading" class="stack">
+            <n-skeleton text :repeat="8" />
+          </div>
+          <div v-else-if="filteredNodes.length === 0" class="empty-state">
+            {{ nodes.length ? '没有符合搜索条件的节点。' : '尚未注册 ESP32-C3 节点。' }}
+          </div>
+          <div v-else class="node-list">
+            <article
+              v-for="node in filteredNodes"
+              :key="node.id"
+              class="node-card"
+              :class="{ 'is-off': !node.enabled }"
+            >
+              <div class="node-head">
+                <span class="node-dot" :class="{ online: isOnline(node) }" />
+                <div class="node-title">
+                  <div class="node-name">
+                    <strong>{{ node.name }}</strong>
+                    <n-tag size="small" :bordered="false" :type="isOnline(node) ? 'success' : 'default'">
+                      {{ isOnline(node) ? '在线' : '离线' }}
+                    </n-tag>
+                    <n-tag v-if="!node.enabled" size="small" type="warning" :bordered="false">已禁用</n-tag>
+                  </div>
+                  <div class="muted small-text node-keyline">
+                    {{ ipOf(node) || node.base_url }} · 固件 {{ firmwareOf(node) || '未上报' }} ·
+                    {{ node.channels.length }} 路通道 · 心跳 {{ formatTime(node.last_seen) }}
+                  </div>
+                </div>
+                <n-switch
+                  :value="node.enabled"
+                  :disabled="!auth.isAdmin || busyNodeId === node.id"
+                  :loading="busyNodeId === node.id"
+                  @update:value="(value: boolean) => toggleNodeEnabled(node, value)"
+                />
+              </div>
+
+              <div v-if="node.channels.length" class="channel-rows">
+                <div v-for="channel in node.channels" :key="channel.channel" class="channel-row">
+                  <span class="ch-tag">CH{{ channel.channel }}</span>
+                  <span class="ch-name">{{ channel.name || '未命名' }}</span>
+                  <span class="muted small-text mono">
+                    GPIO{{ channel.gpio ?? '—' }} · {{ channel.idle_level }}→{{ channel.active_level }}
+                  </span>
+                  <span class="muted small-text">{{ channel.pulse_ms }} / {{ channel.max_pulse_ms }} ms</span>
+                  <n-button
+                    v-if="auth.isAdmin"
+                    class="ch-test"
+                    size="tiny"
+                    quaternary
+                    type="warning"
+                    :disabled="!node.enabled"
+                    @click="openRelayTest(node, channel)"
+                  >
+                    脉冲测试
+                  </n-button>
+                </div>
+              </div>
+              <div v-else class="muted small-text">该节点尚未配置继电器通道。</div>
+
+              <div v-if="nodePins(node).length" class="gpio-strip">
+                <div class="gpio-strip-head">
+                  <span class="gpio-strip-title">逻辑 GPIO</span>
+                  <span class="muted small-text">
+                    已用 {{ nodeBusyPins(node).length }} / {{ nodePins(node).length }}
+                    <template v-if="topologyNode(node)">
+                      · {{ topologyNode(node)!.board }}
+                    </template>
+                  </span>
+                  <n-button size="tiny" quaternary @click="toggleNodeGpio(node)">
+                    {{ expandedGpio.has(node.id) ? '收起' : `全部 GPIO（${nodePins(node).length}）` }}
+                  </n-button>
+                  <router-link class="gpio-topology-link" to="/topology">拓扑 →</router-link>
+                </div>
+                <div v-if="shownNodePins(node).length" class="gpio-chips">
+                  <div
+                    v-for="pin in shownNodePins(node)"
+                    :key="`${pin.gpio}`"
+                    class="gpio-chip"
+                    :class="pin.status"
+                  >
+                    <span class="gpio-label mono">{{ pin.label }}</span>
+                    <n-tag size="tiny" :type="pinStatusType(pin)" :bordered="false">
+                      {{ pinStatusLabel(pin) }}
+                    </n-tag>
+                    <span v-if="pinUseText(pin)" class="gpio-use">{{ pinUseText(pin) }}</span>
+                    <span v-else class="muted small-text gpio-use">{{ pin.function }}</span>
+                  </div>
+                </div>
+                <div v-else class="muted small-text gpio-idle">
+                  全部 {{ nodePins(node).length }} 路 GPIO 空闲，没有绑定设备动作。
+                </div>
+                <div
+                  v-if="expandedGpio.has(node.id) && topologyNode(node)"
+                  class="muted small-text gpio-note"
+                >
+                  {{ topologyNode(node)!.pin_note }}
+                </div>
+              </div>
+
+              <div class="node-foot">
+                <div class="row">
+                  <n-button
+                    v-if="auth.isOperator"
+                    size="small"
+                    secondary
+                    :loading="busyNodeId === node.id"
+                    @click="testNode(node)"
+                  >
+                    测试连接
+                  </n-button>
+                  <n-button size="small" secondary @click="openStatus(node)">实时状态</n-button>
+                  <n-button v-if="auth.isAdmin" size="small" secondary @click="openEdit(node)">
+                    编辑节点
+                  </n-button>
+                </div>
+                <n-dropdown
+                  v-if="auth.isOperator"
+                  trigger="click"
+                  :options="nodeMenu(node)"
+                  @select="(key: string) => handleNodeMenu(key, node)"
+                >
+                  <n-button size="small" quaternary>更多 ▾</n-button>
+                </n-dropdown>
+              </div>
+
+              <details class="node-details">
+                <summary>技术详情</summary>
+                <div class="node-meta">
+                  <div>
+                    <span>节点 ID</span>
+                    <strong class="mono">{{ node.id }}</strong>
+                  </div>
+                  <div>
+                    <span>访问地址</span>
+                    <strong class="mono">{{ node.base_url }}</strong>
+                  </div>
+                  <div>
+                    <span>节点 IP / 来源</span>
+                    <strong class="mono">
+                      {{ ipOf(node) || '未知' }}
+                      <n-tag size="tiny" :bordered="false">{{ node.ip_source || 'unknown' }}</n-tag>
+                    </strong>
+                  </div>
+                  <div>
+                    <span>MAC / RSSI</span>
+                    <strong class="mono">{{ macOf(node) }} · {{ rssiOf(node) }}</strong>
+                  </div>
+                  <div>
+                    <span>监听端口</span>
+                    <strong class="small-text">{{ portSummary(node) }}</strong>
+                  </div>
+                  <div>
+                    <span>心跳周期 / 最大脉冲</span>
+                    <strong>{{ node.heartbeat_interval_ms }} ms / {{ node.max_pulse_ms }} ms</strong>
+                  </div>
+                  <div>
+                    <span>IP 更新时间</span>
+                    <strong>{{ formatTime(node.ip_updated_at) }}</strong>
+                  </div>
+                  <div>
+                    <span>Token 指纹（节点 / 强制）</span>
+                    <strong class="mono">{{ node.token_hint || '—' }} / {{ node.force_token_hint || '—' }}</strong>
+                  </div>
+                </div>
+              </details>
+            </article>
+          </div>
+        </section>
+      </section>
+
+      <aside v-if="auth.isAdmin" class="stack nodes-aside">
+        <section class="pd-card pd-card-pad stack enrollment-panel">
           <div class="row-between">
             <div>
-              <strong>{{ token.name }}</strong>
-              <div class="muted small-text mono">{{ token.id }}</div>
+              <h2 class="section-title">自动注册令牌</h2>
+              <p class="section-subtitle">{{ activeTokenCount }} 个可用 · 固件首次配网填写一次</p>
             </div>
-            <n-tag v-if="token.revoked_at" size="small" type="error" :bordered="false">
-              已撤销
-            </n-tag>
-            <n-tag
-              v-else-if="token.use_count >= token.max_uses"
-              size="small"
-              type="warning"
-              :bordered="false"
-            >
-              已用尽
-            </n-tag>
-            <n-tag v-else size="small" type="success" :bordered="false">可用</n-tag>
-          </div>
-          <div class="node-detail-grid">
-            <div>
-              <span>允许 CIDR</span>
-              <strong class="mono small-text">
-                {{ token.allowed_cidrs.length ? token.allowed_cidrs.join(', ') : '不限' }}
-              </strong>
-            </div>
-            <div>
-              <span>使用次数</span>
-              <strong>{{ token.use_count }} / {{ token.max_uses }}</strong>
-            </div>
-            <div>
-              <span>有效期</span>
-              <strong>{{ formatTime(token.expires_at) }}</strong>
-            </div>
-            <div>
-              <span>Token 指纹</span>
-              <strong class="mono">{{ token.secret_hint || '—' }}</strong>
-            </div>
-          </div>
-          <div v-if="!token.revoked_at" class="row row-end">
-            <n-button
-              size="tiny"
-              secondary
-              type="error"
-              @click="revokeEnrollmentToken(token)"
-            >
-              撤销令牌
+            <n-button size="tiny" quaternary :loading="loadingEnrollments" @click="loadEnrollmentTokens">
+              刷新
             </n-button>
           </div>
-        </article>
-      </div>
-    </section>
 
-    <section class="pd-card pd-card-pad stack" style="margin-top: 16px">
-      <div class="toolbar">
-        <n-input
-          v-model:value="query"
-          clearable
-          placeholder="搜索节点名称、地址、IP 或固件版本"
-          style="width: min(360px, 100%)"
-        />
-        <span class="muted small-text">共 {{ filteredNodes.length }} / {{ nodes.length }} 个节点</span>
-      </div>
+          <details class="enroll-flow">
+            <summary>配网流程</summary>
+            <p>
+              刷机 → 连接热点 <code>PowerNode-XXXXXX</code>（AP 无密码）→ 打开
+              <code>http://192.168.4.1/manage</code> → 管理员密码（默认 <code>admin</code>）→
+              扫描并点选 2.4GHz Wi-Fi（密码手动输入）→ 填写服务端 URL、下方一次性 Enrollment
+              Token、节点名与通道 JSON。联网后可用 <code>http://powernode-xxxxxx.local/manage</code>
+              或节点 IP 管理；GPIO9 短按可临时进入配网，不清除旧配置。
+            </p>
+          </details>
 
-      <div v-if="loading" class="stack">
-        <n-skeleton text :repeat="8" />
-      </div>
-      <div v-else-if="filteredNodes.length === 0" class="empty-state">
-        {{ nodes.length ? '没有符合搜索条件的节点。' : '尚未注册 ESP32-C3 节点。' }}
-      </div>
-      <div v-else class="node-list">
-        <article v-for="node in filteredNodes" :key="node.id" class="node-card">
-          <div class="node-head">
-            <div class="node-title">
-              <div class="row">
-                <span class="node-dot" :class="{ online: isOnline(node) }" />
-                <strong>{{ node.name }}</strong>
-                <n-tag size="small" :bordered="false" :type="isOnline(node) ? 'success' : 'default'">
-                  {{ isOnline(node) ? '在线' : '离线' }}
-                </n-tag>
-                <n-tag v-if="!node.enabled" size="small" type="warning" :bordered="false">已禁用</n-tag>
-              </div>
-              <div class="muted small-text mono">{{ node.id }}</div>
-            </div>
-            <div class="row">
-              <n-switch
-                :value="node.enabled"
-                :disabled="!auth.isAdmin || busyNodeId === node.id"
-                :loading="busyNodeId === node.id"
-                @update:value="(value: boolean) => toggleNodeEnabled(node, value)"
-              />
-              <n-button
-                v-if="auth.isOperator"
-                size="small"
-                secondary
-                :loading="busyNodeId === node.id"
-                @click="testNode(node)"
-              >
-                测试连接
-              </n-button>
-              <n-button
-                v-if="auth.isOperator"
-                size="small"
-                secondary
-                :disabled="busyNodeId === node.id"
-                @click="syncNodeChannels(node)"
-              >
-                同步通道
-              </n-button>
-            </div>
+          <div v-if="enrollmentTokens.length === 0" class="muted small-text">
+            尚未创建自动注册令牌。点击右上角「创建自动注册令牌」即可。
           </div>
-
-          <div class="node-meta">
-            <div>
-              <span>访问地址</span>
-              <strong class="mono">{{ node.base_url }}</strong>
-            </div>
-            <div>
-              <span>固件版本</span>
-              <strong>{{ firmwareOf(node) || '未上报' }}</strong>
-            </div>
-            <div>
-              <span>节点 IP</span>
-              <strong class="mono">
-                {{ ipOf(node) || '未知' }}
-                <n-tag size="tiny" :bordered="false">{{ node.ip_source || 'unknown' }}</n-tag>
-              </strong>
-            </div>
-            <div>
-              <span>MAC / RSSI</span>
-              <strong class="mono">{{ macOf(node) }} · {{ rssiOf(node) }}</strong>
-            </div>
-            <div>
-              <span>最后心跳 / IP 更新时间</span>
-              <strong>{{ formatTime(node.last_seen) }} / {{ formatTime(node.ip_updated_at) }}</strong>
-            </div>
-            <div>
-              <span>监听端口</span>
-              <strong class="small-text">{{ portSummary(node) }}</strong>
-            </div>
-            <div>
-              <span>心跳周期 / 最大脉冲</span>
-              <strong>{{ node.heartbeat_interval_ms }} ms / {{ node.max_pulse_ms }} ms</strong>
-            </div>
-            <div>
-              <span>Token 指纹</span>
-              <strong class="mono">{{ node.token_hint || '—' }} / {{ node.force_token_hint || '—' }}</strong>
-            </div>
-          </div>
-
-          <div v-if="node.channels.length" class="channel-card-grid">
-            <article v-for="channel in node.channels" :key="channel.channel" class="channel-card">
-              <div class="row-between">
-                <div>
-                  <strong>CH{{ channel.channel }}</strong>
-                  <span class="muted small-text"> · {{ channel.name || '未命名' }}</span>
-                </div>
-                <n-button
-                  v-if="auth.isAdmin"
-                  size="tiny"
-                  secondary
+          <div v-else class="token-list">
+            <article
+              v-for="token in enrollmentTokens"
+              :key="token.id"
+              class="token-row"
+              :class="{ 'muted-token': Boolean(token.revoked_at || token.use_count >= token.max_uses) }"
+            >
+              <div class="token-head">
+                <strong>{{ token.name }}</strong>
+                <n-tag v-if="token.revoked_at" size="small" type="error" :bordered="false">已撤销</n-tag>
+                <n-tag
+                  v-else-if="token.use_count >= token.max_uses"
+                  size="small"
                   type="warning"
-                  :disabled="!node.enabled"
-                  @click="openRelayTest(node, channel)"
+                  :bordered="false"
                 >
-                  脉冲测试
-                </n-button>
-                <span v-else class="muted small-text">仅管理员可测试</span>
+                  已用尽
+                </n-tag>
+                <n-tag v-else size="small" type="success" :bordered="false">可用</n-tag>
               </div>
-              <div class="channel-facts">
-                <div>
-                  <span>GPIO</span>
-                  <strong class="mono">GPIO{{ channel.gpio ?? '—' }}</strong>
-                </div>
-                <div>
-                  <span>常态 → 有效</span>
-                  <strong>{{ channel.idle_level }} → {{ channel.active_level }}</strong>
-                </div>
-                <div>
-                  <span>默认脉冲</span>
-                  <strong>{{ channel.pulse_ms }} ms</strong>
-                </div>
-                <div>
-                  <span>最大脉冲</span>
-                  <strong>{{ channel.max_pulse_ms }} ms</strong>
-                </div>
+              <div class="muted small-text">
+                {{ token.use_count }} / {{ token.max_uses }} 次 · 有效期 {{ formatTime(token.expires_at) }}
+              </div>
+              <div class="muted small-text mono token-id">{{ token.id }}</div>
+              <div class="muted small-text mono">
+                {{ token.allowed_cidrs.length ? token.allowed_cidrs.join(', ') : '来源不限' }} ·
+                {{ token.secret_hint || '—' }}
+              </div>
+              <div v-if="!token.revoked_at" class="row row-end">
+                <n-button size="tiny" secondary type="error" @click="revokeEnrollmentToken(token)">
+                  撤销令牌
+                </n-button>
               </div>
             </article>
           </div>
-          <div v-else class="muted small-text">该节点尚未配置继电器通道。</div>
 
-          <div class="row node-actions">
-            <n-button size="small" secondary @click="openStatus(node)">查看实时状态</n-button>
-            <template v-if="auth.isAdmin">
-              <n-button size="small" secondary @click="openChannelEditor(node)">编辑通道</n-button>
-              <n-button size="small" secondary @click="openEdit(node)">编辑节点</n-button>
-              <n-button size="small" secondary @click="openProvisioningReal(node)">配网说明</n-button>
-              <n-button
-                size="small"
-                secondary
-                :disabled="!node.enabled || !isOnline(node)"
-                @click="openWifiModal(node)"
-              >
-                修改 Wi-Fi
-              </n-button>
-              <n-button size="small" secondary @click="openRotate(node)">轮换 Token</n-button>
-              <n-button
-                size="small"
-                secondary
-                :disabled="!node.enabled || !isOnline(node)"
-                @click="openOta(node)"
-              >
-                OTA 升级
-              </n-button>
-              <n-button size="small" quaternary type="error" @click="deleteNode(node)">删除</n-button>
-            </template>
+          <div class="enroll-foot">
+            <n-button size="tiny" quaternary @click="openCreate">手动登记节点（兼容方式）</n-button>
           </div>
-        </article>
-      </div>
-    </section>
+        </section>
+      </aside>
+    </div>
 
     <n-modal
       v-model:show="nodeModal.show"
@@ -1763,22 +1997,35 @@ onMounted(() => {
               <span>发布说明</span>
               <n-input v-model:value="otaModal.uploadNotes" placeholder="可选" />
             </label>
-            <label class="field span-2">
+            <div class="field span-2">
               <span>固件文件（.bin）</span>
-              <input
-                type="file"
+              <n-upload
+                ref="firmwareUploadRef"
+                :show-file-list="false"
+                :default-upload="false"
                 accept=".bin,application/octet-stream"
-                @change="handleFirmwareFile"
-              />
-            </label>
+                :disabled="otaModal.uploading"
+                @change="handleFirmwareUploadChange"
+              >
+                <n-upload-dragger class="firmware-dragger">
+                  <div class="firmware-dragger-title">点击选择文件，或把 .bin 拖到这里</div>
+                  <div class="firmware-dragger-hint">
+                    powernode.bin · 仅接受 0xE9 开头的 OTA app 镜像
+                  </div>
+                </n-upload-dragger>
+              </n-upload>
+              <div v-if="otaModal.uploadFile" class="row firmware-selected">
+                <span class="small-text">
+                  {{ otaModal.uploadFile.name }}（{{ Math.ceil(otaModal.uploadFile.size / 1024) }} KB）
+                </span>
+                <n-button size="small" quaternary @click="clearFirmwareFile">清除</n-button>
+              </div>
+            </div>
           </div>
           <div class="row">
             <n-button secondary :loading="otaModal.uploading" @click="uploadFirmware">
               上传固件镜像
             </n-button>
-            <span v-if="otaModal.uploadFile" class="muted small-text">
-              已选：{{ otaModal.uploadFile.name }}（{{ Math.ceil(otaModal.uploadFile.size / 1024) }} KB）
-            </span>
           </div>
 
           <hr class="soft-divider" />
@@ -1878,50 +2125,197 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.safety-banner {
-  padding: 16px 18px;
-  border-color: rgba(217, 119, 6, 0.28);
-  background: rgba(217, 119, 6, 0.06);
+.nodes-view {
+  padding-bottom: 24px;
 }
-.safety-banner strong {
-  font-size: 13px;
+.nodes-view .page-header {
+  margin-bottom: 14px;
 }
-.safety-banner p {
-  margin: 5px 0 0;
+.summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 28px;
+  padding: 12px 18px;
+  margin-bottom: 12px;
+}
+.summary-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 118px;
+}
+.summary-item span {
   color: var(--pd-muted);
   font-size: 12px;
-  line-height: 1.65;
 }
-.node-list {
+.summary-item strong {
+  font-size: 15px;
+  font-weight: 750;
+  letter-spacing: -0.01em;
+}
+.summary-item strong.ok {
+  color: #059669;
+}
+.summary-item strong.warn {
+  color: #d97706;
+}
+.summary-hint {
+  margin-left: auto;
+}
+
+.safety-fold {
+  margin-bottom: 16px;
+  border: 1px solid rgba(217, 119, 6, 0.26);
+  border-radius: 10px;
+  background: rgba(217, 119, 6, 0.05);
+  font-size: 12px;
+}
+.safety-fold summary {
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 14px;
+  color: #b45309;
+  font-weight: 650;
+  cursor: pointer;
+  list-style: none;
+}
+.safety-fold summary::-webkit-details-marker {
+  display: none;
+}
+.safety-fold summary::before {
+  content: '⚠';
+}
+.safety-fold p {
+  margin: 0;
+  padding: 0 14px 11px;
+  color: var(--pd-muted);
+  line-height: 1.6;
+}
+
+.nodes-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  align-items: start;
+  gap: 16px;
+}
+.nodes-grid.no-aside {
+  grid-template-columns: minmax(0, 1fr);
+}
+.nodes-main,
+.nodes-aside {
+  min-width: 0;
+}
+.nodes-panel {
   gap: 14px;
 }
-.node-card {
-  padding: 17px;
-  border: 1px solid var(--pd-border);
-  border-radius: 13px;
+.nodes-panel-head {
   display: flex;
-  flex-direction: column;
-  gap: 14px;
-  background: color-mix(in srgb, var(--pd-panel-solid) 70%, transparent);
-}
-.node-head,
-.node-title {
-  display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
 }
-.node-title {
+.nodes-panel-head .section-title {
+  margin: 0;
+  font-size: 15px;
+}
+.nodes-panel-head .section-subtitle {
+  margin: 2px 0 0;
+}
+
+.enrollment-panel {
+  gap: 12px;
+}
+.enroll-flow {
+  padding: 8px 11px;
+  border: 1px dashed var(--pd-border);
+  border-radius: 9px;
+  font-size: 12px;
+}
+.enroll-flow summary {
+  color: var(--pd-text);
+  font-weight: 650;
+  cursor: pointer;
+  list-style: none;
+}
+.enroll-flow summary::-webkit-details-marker {
+  display: none;
+}
+.enroll-flow summary::before {
+  content: '▸ ';
+  color: var(--pd-muted);
+}
+.enroll-flow[open] summary::before {
+  content: '▾ ';
+}
+.enroll-flow p {
+  margin: 8px 0 0;
+  color: var(--pd-muted);
+  line-height: 1.6;
+}
+.enroll-flow code {
+  font-family: "SFMono-Regular", Consolas, monospace;
+}
+.token-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.token-row {
+  padding: 10px 12px;
+  border: 1px solid var(--pd-border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--pd-panel-solid) 72%, transparent);
+  display: flex;
   flex-direction: column;
   gap: 5px;
 }
-.node-title strong {
-  font-size: 15px;
+.token-row.muted-token {
+  opacity: 0.68;
+}
+.token-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.token-id {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.enroll-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 8px;
+  border-top: 1px dashed var(--pd-border);
+}
+
+.node-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.node-card {
+  padding: 14px 16px;
+  border: 1px solid var(--pd-border);
+  border-radius: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  background: color-mix(in srgb, var(--pd-panel-solid) 72%, transparent);
+}
+.node-card.is-off {
+  opacity: 0.72;
+}
+.node-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
 .node-dot {
+  flex: 0 0 9px;
   width: 9px;
   height: 9px;
   border-radius: 50%;
@@ -1929,15 +2323,171 @@ onMounted(() => {
 }
 .node-dot.online {
   background: #10b981;
-  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.15);
+  box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.15);
+}
+.node-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.node-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.node-name strong {
+  font-size: 15px;
+  letter-spacing: -0.01em;
+}
+.node-keyline {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.channel-rows {
+  border: 1px solid var(--pd-border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--pd-bg) 45%, transparent);
+}
+.channel-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  font-size: 12px;
+}
+.channel-row + .channel-row {
+  border-top: 1px solid var(--pd-border);
+}
+.ch-tag {
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--pd-accent-soft);
+  color: var(--pd-accent);
+  font-size: 11px;
+  font-weight: 750;
+}
+.ch-name {
+  min-width: 84px;
+  font-weight: 650;
+}
+.ch-test {
+  margin-left: auto;
+}
+
+.gpio-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 11px;
+  border: 1px solid var(--pd-border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--pd-bg) 45%, transparent);
+}
+.gpio-strip-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.gpio-strip-title {
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: 0.04em;
+  color: var(--pd-muted);
+  text-transform: uppercase;
+}
+.gpio-topology-link {
+  margin-left: auto;
+  color: var(--pd-accent);
+  font-size: 12px;
+  font-weight: 650;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.gpio-topology-link:hover {
+  text-decoration: underline;
+}
+.gpio-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.gpio-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--pd-border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--pd-panel-solid) 78%, transparent);
+  font-size: 11px;
+}
+.gpio-chip.assigned {
+  border-color: rgba(16, 185, 129, 0.34);
+  background: rgba(16, 185, 129, 0.08);
+}
+.gpio-chip.channel_only {
+  border-color: rgba(217, 119, 6, 0.34);
+  background: rgba(217, 119, 6, 0.08);
+}
+.gpio-label {
+  font-weight: 750;
+}
+.gpio-use {
+  overflow: hidden;
+  max-width: 340px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gpio-idle {
+  line-height: 1.5;
+}
+.gpio-note {
+  line-height: 1.5;
+}
+
+.node-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.node-details {
+  padding-top: 10px;
+  border-top: 1px dashed var(--pd-border);
+}
+.node-details summary {
+  color: var(--pd-muted);
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+  list-style: none;
+}
+.node-details summary::-webkit-details-marker {
+  display: none;
+}
+.node-details summary::before {
+  content: '▸ ';
+}
+.node-details[open] summary::before {
+  content: '▾ ';
+}
+.node-details[open] summary {
+  margin-bottom: 10px;
 }
 .node-meta {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px 16px;
-  padding: 12px 14px;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--pd-bg) 55%, transparent);
 }
 .node-meta div {
   min-width: 0;
@@ -1947,7 +2497,7 @@ onMounted(() => {
   display: block;
 }
 .node-meta span {
-  margin-bottom: 3px;
+  margin-bottom: 2px;
   color: var(--pd-muted);
   font-size: 10px;
   font-weight: 700;
@@ -1960,16 +2510,13 @@ onMounted(() => {
   font-size: 12px;
   font-weight: 650;
 }
-.enrollment-card-grid,
-.channel-card-grid,
 .runtime-channel-grid,
 .firmware-card-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
   gap: 11px;
 }
-.node-detail-card,
-.channel-card {
+.node-detail-card {
   padding: 13px 14px;
   border: 1px solid var(--pd-border);
   border-radius: 11px;
@@ -1978,17 +2525,12 @@ onMounted(() => {
   flex-direction: column;
   gap: 10px;
 }
-.muted-card {
-  opacity: 0.72;
-}
-.node-detail-grid,
-.channel-facts {
+.node-detail-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 7px;
 }
-.node-detail-grid > div,
-.channel-facts > div {
+.node-detail-grid > div {
   min-width: 0;
   padding: 7px 9px;
   border-radius: 8px;
@@ -1998,15 +2540,12 @@ onMounted(() => {
   grid-column: 1 / -1;
 }
 .node-detail-grid span,
-.node-detail-grid strong,
-.channel-facts span,
-.channel-facts strong {
+.node-detail-grid strong {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.node-detail-grid span,
-.channel-facts span {
+.node-detail-grid span {
   margin-bottom: 2px;
   color: var(--pd-muted);
   font-size: 9px;
@@ -2022,9 +2561,6 @@ onMounted(() => {
 }
 .runtime-channel-card.busy {
   border-color: rgba(217, 119, 6, 0.45);
-}
-.node-actions {
-  padding-top: 4px;
 }
 .channel-editor-row {
   padding: 14px;
@@ -2105,6 +2641,22 @@ onMounted(() => {
   color: var(--pd-muted);
   font-size: 12px;
 }
+.firmware-dragger {
+  padding: 16px 12px;
+  text-align: center;
+}
+.firmware-dragger-title {
+  color: var(--pd-text);
+  font-size: 13px;
+}
+.firmware-dragger-hint {
+  margin-top: 4px;
+  color: var(--pd-muted);
+  font-size: 12px;
+}
+.firmware-selected {
+  margin-top: 8px;
+}
 .ota-upload {
   display: flex;
   align-items: center;
@@ -2119,24 +2671,32 @@ onMounted(() => {
   color: var(--pd-muted);
   font-size: 11px;
 }
+@media (max-width: 1240px) {
+  .nodes-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 @media (max-width: 1100px) {
   .channel-fields {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 @media (max-width: 760px) {
+  .summary-hint {
+    margin-left: 0;
+  }
   .node-meta,
   .status-summary,
   .channel-fields {
     grid-template-columns: 1fr;
   }
-  .enrollment-card-grid,
-  .channel-card-grid,
   .runtime-channel-grid,
   .firmware-card-grid,
-  .node-detail-grid,
-  .channel-facts {
+  .node-detail-grid {
     grid-template-columns: 1fr;
+  }
+  .ch-test {
+    margin-left: 0;
   }
 }
 </style>

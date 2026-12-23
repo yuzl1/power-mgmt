@@ -30,6 +30,7 @@ class NodeHttpApi {
   void handleResetPulse();
   void handleForceOff();
   void handleRelease();
+  void handleRelayConfig();
   void handleWifiUpdate();
   void handleOtaStart();
   void handleOtaStatus();

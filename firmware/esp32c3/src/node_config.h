@@ -7,7 +7,7 @@
 
 namespace powernode {
 
-constexpr const char* kFirmwareVersion = "2.0.2";
+constexpr const char* kFirmwareVersion = "2.1.0";
 constexpr uint32_t kMinPulseMs = 10;
 constexpr uint32_t kMaxShortPulseMs = 1000;
 constexpr uint32_t kMinForceOffMs = 4000;
@@ -55,6 +55,13 @@ struct ChannelConfig {
   bool externalDriver = false;
 };
 
+struct GpioCapability {
+  int gpio = -1;
+  bool usable = false;
+  bool reserved = false;
+  String note;
+};
+
 struct CandidateWifi {
   bool present = false;
   String ssid;
@@ -88,7 +95,9 @@ struct NodeConfig {
 };
 
 std::vector<ChannelConfig> defaultChannels();
+std::vector<GpioCapability> gpioCapabilities();
 bool isValidAccessibleGpio(int gpio);
+bool validateChannelList(const std::vector<ChannelConfig>& channels, String& error);
 bool validateNodeConfig(const NodeConfig& config, String& error);
 bool validateBootstrapConfig(const NodeConfig& config, String& error);
 bool validateServerUrl(const String& url, String& error);

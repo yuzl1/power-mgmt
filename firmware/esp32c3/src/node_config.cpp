@@ -102,6 +102,42 @@ bool isValidAccessibleGpio(int gpio) {
   return true;
 }
 
+std::vector<GpioCapability> gpioCapabilities() {
+  std::vector<GpioCapability> capabilities;
+  for (int gpio : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 21}) {
+    GpioCapability capability;
+    capability.gpio = gpio;
+    capability.usable = isValidAccessibleGpio(gpio);
+    capability.reserved = !capability.usable;
+    switch (gpio) {
+      case 0:
+      case 1:
+        capability.note = "启动/串口复用引脚，接继电器后串口日志可能不可用";
+        break;
+      case 2:
+        capability.note = "启动 strapping 引脚，上电电平影响启动模式，谨慎使用";
+        break;
+      case 8:
+        capability.note = "板载 LED 引脚，通道占用时无法再驱动 LED";
+        break;
+      case 9:
+        capability.note = "BOOT 键 / 临时配网 / 长按恢复，禁止接继电器";
+        break;
+      case 20:
+        capability.note = "UART0 RX，占用后串口不可用";
+        break;
+      case 21:
+        capability.note = "UART0 TX，占用后串口不可用";
+        break;
+      default:
+        capability.note = "3.3V 逻辑 GPIO，禁止输入 5V";
+        break;
+    }
+    capabilities.push_back(capability);
+  }
+  return capabilities;
+}
+
 String normalizeServerUrl(const String& url) {
   String value = url;
   value.trim();
@@ -191,14 +227,22 @@ bool validateBaseConfig(const NodeConfig& config,
       return false;
     }
   }
-  if (config.channels.empty() || config.channels.size() > kMaxChannels) {
+  return validateChannelList(config.channels, error);
+}
+
+}  // namespace
+
+bool validateChannelList(const std::vector<ChannelConfig>& channels,
+                         String& error) {
+  error = "";
+  if (channels.empty() || channels.size() > kMaxChannels) {
     error = "between 1 and 16 relay channels are required";
     return false;
   }
 
   bool channelUsed[kMaxChannels] = {};
   bool gpioUsed[22] = {};
-  for (const ChannelConfig& channel : config.channels) {
+  for (const ChannelConfig& channel : channels) {
     if (channel.channel >= kMaxChannels) {
       error = "channel number must be between 0 and 15";
       return false;
@@ -257,8 +301,6 @@ bool validateBaseConfig(const NodeConfig& config,
   }
   return true;
 }
-
-}  // namespace
 
 bool validateBootstrapConfig(const NodeConfig& config, String& error) {
   if (!validateBaseConfig(config, error, true)) {

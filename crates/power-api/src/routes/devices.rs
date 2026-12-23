@@ -156,6 +156,114 @@ fn validate_base_device(input: DeviceBaseValidation<'_>) -> ApiResult<Value> {
     Ok(normalized)
 }
 
+/// Accept either an explicit relay channel or a GPIO the node reported as
+/// usable. GPIO bindings are resolved to a channel, allocating and pushing a
+/// new channel table to the node when needed.
+async fn resolve_channel_for_gpio(
+    state: &AppState,
+    driver_type: &str,
+    node_id: Option<&str>,
+    channel: Option<i64>,
+    gpio: Option<i64>,
+    what: &str,
+) -> ApiResult<Option<i64>> {
+    let Some(gpio) = gpio else {
+        return Ok(channel);
+    };
+    if channel.is_some() {
+        return Err(ApiError::unprocessable(format!(
+            "{what}不能同时指定通道号和 GPIO"
+        )));
+    }
+    if parse_driver(driver_type)? != DriverKind::Esp32c3Node {
+        return Err(ApiError::unprocessable(format!(
+            "只有 esp32c3_node 驱动支持按 GPIO 绑定{what}"
+        )));
+    }
+    let node_id = node_id
+        .ok_or_else(|| ApiError::unprocessable(format!("按 GPIO 绑定{what}时必须指定节点")))?;
+    let resolved = super::nodes::ensure_node_channel_for_gpio(state, node_id, gpio).await?;
+    Ok(Some(resolved))
+}
+
+/// Local (server-side) GPIO binding for the `local_gpio` driver. The chip is
+/// normalized to the `/dev/gpiochipN` form the driver requires, and partial
+/// or non-local_gpio bindings are rejected.
+fn resolve_local_gpio(
+    driver_type: &str,
+    gpiochip: Option<String>,
+    line: Option<i64>,
+    what: &str,
+) -> ApiResult<Option<(String, i64)>> {
+    let gpiochip = gpiochip
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let (gpiochip, line) = match (gpiochip, line) {
+        (None, None) => return Ok(None),
+        (None, Some(_)) => {
+            return Err(ApiError::unprocessable(format!(
+                "{what}的 line 需要同时提供 gpiochip"
+            )))
+        }
+        (Some(_), None) => {
+            return Err(ApiError::unprocessable(format!(
+                "{what}的 gpiochip 需要同时提供 line"
+            )))
+        }
+        (Some(chip), Some(line)) => (chip, line),
+    };
+    if parse_driver(driver_type)? != DriverKind::LocalGpio {
+        return Err(ApiError::unprocessable(format!(
+            "只有 local_gpio 驱动支持按服务端 GPIO 绑定{what}"
+        )));
+    }
+    let chip = gpiochip.trim_start_matches("/dev/");
+    let Some(suffix) = chip.strip_prefix("gpiochip") else {
+        return Err(ApiError::unprocessable(format!(
+            "{what}的 gpiochip 必须形如 /dev/gpiochipN"
+        )));
+    };
+    if suffix.is_empty() || !suffix.chars().all(|ch| ch.is_ascii_digit()) {
+        return Err(ApiError::unprocessable(format!(
+            "{what}的 gpiochip 必须形如 /dev/gpiochipN"
+        )));
+    }
+    if !(0..=255).contains(&line) {
+        return Err(ApiError::unprocessable(format!(
+            "{what}的 line 必须在 0～255 之间"
+        )));
+    }
+    Ok(Some((format!("/dev/gpiochip{suffix}"), line)))
+}
+
+/// Reject binding two devices to the same server GPIO, which would let one
+/// device's pulses press another device's power button.
+async fn ensure_local_pin_free(
+    state: &AppState,
+    exclude_device_id: Option<&str>,
+    gpiochip: &str,
+    line: i64,
+    what: &str,
+) -> ApiResult<()> {
+    let devices = state.service.store().list_devices().await?;
+    for device in devices {
+        if exclude_device_id == Some(device.id.as_str()) {
+            continue;
+        }
+        let uses_power = device.power_local_gpiochip.as_deref() == Some(gpiochip)
+            && device.power_local_line == Some(line);
+        let uses_reset = device.reset_local_gpiochip.as_deref() == Some(gpiochip)
+            && device.reset_local_line == Some(line);
+        if uses_power || uses_reset {
+            return Err(ApiError::conflict(format!(
+                "{what} {gpiochip} line {line} 已被设备「{}」占用，请换一个引脚",
+                device.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn validate_node_binding(
     state: &AppState,
     driver_type: &str,
@@ -200,6 +308,10 @@ fn device_json(device: &Device) -> Value {
         "reset_driver_type": device.reset_driver_type,
         "reset_node_id": device.reset_node_id,
         "reset_channel": device.reset_channel,
+        "power_local_gpiochip": device.power_local_gpiochip,
+        "power_local_line": device.power_local_line,
+        "reset_local_gpiochip": device.reset_local_gpiochip,
+        "reset_local_line": device.reset_local_line,
         "pulse_ms": device.pulse_ms,
         "active_level": device.active_level,
         "force_off_ms": device.force_off_ms,
@@ -284,26 +396,79 @@ async fn create_device(
         aggregation: &payload.status_aggregation,
         aggregation_config: &payload.status_aggregation_config,
     })?;
-    if let Some(reset) = payload.reset_driver_type.as_deref() {
-        validate_node_binding(
+    let reset_channel = if let Some(reset) = payload.reset_driver_type.as_deref() {
+        let channel = resolve_channel_for_gpio(
             &state,
             reset,
             payload.reset_node_id.as_deref(),
             payload.reset_channel,
+            payload.reset_gpio,
+            "复位通道",
         )
         .await?;
-    } else if payload.reset_node_id.is_some() || payload.reset_channel.is_some() {
+        validate_node_binding(&state, reset, payload.reset_node_id.as_deref(), channel).await?;
+        channel
+    } else if payload.reset_node_id.is_some()
+        || payload.reset_channel.is_some()
+        || payload.reset_gpio.is_some()
+    {
         return Err(ApiError::unprocessable(
-            "reset node/channel require reset_driver_type",
+            "reset node/channel/gpio require reset_driver_type",
         ));
-    }
-    validate_node_binding(
+    } else {
+        None
+    };
+    let power_channel = resolve_channel_for_gpio(
         &state,
         &payload.power_driver_type,
         payload.power_node_id.as_deref(),
         payload.power_channel,
+        payload.power_gpio,
+        "电源通道",
     )
     .await?;
+    validate_node_binding(
+        &state,
+        &payload.power_driver_type,
+        payload.power_node_id.as_deref(),
+        power_channel,
+    )
+    .await?;
+    let power_local = resolve_local_gpio(
+        &payload.power_driver_type,
+        payload.power_local_gpiochip.clone(),
+        payload.power_local_line,
+        "电源",
+    )?;
+    let reset_local = if let Some(reset) = payload.reset_driver_type.as_deref() {
+        resolve_local_gpio(
+            reset,
+            payload.reset_local_gpiochip.clone(),
+            payload.reset_local_line,
+            "复位",
+        )?
+    } else if payload.reset_local_gpiochip.is_some() || payload.reset_local_line.is_some() {
+        return Err(ApiError::unprocessable(
+            "reset local gpiochip/line require reset_driver_type",
+        ));
+    } else {
+        None
+    };
+    if let (Some((power_chip, power_line)), Some((reset_chip, reset_line))) =
+        (&power_local, &reset_local)
+    {
+        if power_chip == reset_chip && power_line == reset_line {
+            return Err(ApiError::unprocessable(
+                "电源与复位不能使用同一个服务端 GPIO",
+            ));
+        }
+    }
+    if let Some((chip, line)) = &power_local {
+        ensure_local_pin_free(&state, None, chip, *line, "电源引脚").await?;
+    }
+    if let Some((chip, line)) = &reset_local {
+        ensure_local_pin_free(&state, None, chip, *line, "复位引脚").await?;
+    }
     let tags = validate_tags(&payload.tags)?;
     let now = now_iso();
     let device = Device {
@@ -316,10 +481,14 @@ async fn create_device(
         tags,
         power_driver_type: payload.power_driver_type,
         power_node_id: payload.power_node_id,
-        power_channel: payload.power_channel,
+        power_channel,
         reset_driver_type: payload.reset_driver_type,
         reset_node_id: payload.reset_node_id,
-        reset_channel: payload.reset_channel,
+        reset_channel,
+        power_local_gpiochip: power_local.as_ref().map(|(chip, _)| chip.clone()),
+        power_local_line: power_local.as_ref().map(|(_, line)| *line),
+        reset_local_gpiochip: reset_local.as_ref().map(|(chip, _)| chip.clone()),
+        reset_local_line: reset_local.as_ref().map(|(_, line)| *line),
         pulse_ms: payload.pulse_ms,
         active_level: payload.active_level,
         force_off_ms: payload.force_off_ms,
@@ -389,29 +558,125 @@ async fn update_device(
     let power_driver_type = payload
         .power_driver_type
         .unwrap_or(existing.power_driver_type);
+    if payload.clear_power_node && payload.power_gpio.is_some() {
+        return Err(ApiError::unprocessable(
+            "clear_power_node cannot be combined with power_gpio",
+        ));
+    }
     let power_node_id = if payload.clear_power_node {
         None
     } else {
-        payload.power_node_id.or(existing.power_node_id)
+        payload
+            .power_node_id
+            .clone()
+            .or_else(|| existing.power_node_id.clone())
     };
-    let power_channel = if payload.clear_power_node {
+    let mut power_channel = if payload.clear_power_node {
         None
     } else {
         payload.power_channel.or(existing.power_channel)
     };
-    let (reset_driver_type, reset_node_id, reset_channel) = if payload.clear_reset {
-        (None, None, None)
+    if !payload.clear_power_node {
+        power_channel = resolve_channel_for_gpio(
+            &state,
+            &power_driver_type,
+            power_node_id.as_deref(),
+            power_channel,
+            payload.power_gpio,
+            "电源通道",
+        )
+        .await?;
+    }
+    let (reset_driver_type, reset_node_id) = if payload.clear_reset {
+        (None, None)
     } else {
         (
             payload.reset_driver_type.or(existing.reset_driver_type),
-            payload.reset_node_id.or(existing.reset_node_id),
-            payload.reset_channel.or(existing.reset_channel),
+            payload
+                .reset_node_id
+                .clone()
+                .or_else(|| existing.reset_node_id.clone()),
         )
     };
+    let mut reset_channel = if payload.clear_reset {
+        None
+    } else {
+        payload.reset_channel.or(existing.reset_channel)
+    };
+    if !payload.clear_reset {
+        if let Some(reset) = reset_driver_type.as_deref() {
+            reset_channel = resolve_channel_for_gpio(
+                &state,
+                reset,
+                reset_node_id.as_deref(),
+                reset_channel,
+                payload.reset_gpio,
+                "复位通道",
+            )
+            .await?;
+        } else if payload.reset_gpio.is_some() {
+            return Err(ApiError::unprocessable(
+                "reset_gpio requires reset_driver_type",
+            ));
+        }
+    }
     if reset_driver_type.is_none() && (reset_node_id.is_some() || reset_channel.is_some()) {
         return Err(ApiError::unprocessable(
             "reset node/channel require reset_driver_type",
         ));
+    }
+    let power_local =
+        if payload.clear_power_local || power_driver_type != DriverKind::LocalGpio.as_str() {
+            None
+        } else if payload.power_local_gpiochip.is_some() || payload.power_local_line.is_some() {
+            resolve_local_gpio(
+                &power_driver_type,
+                payload.power_local_gpiochip.clone(),
+                payload.power_local_line,
+                "电源",
+            )?
+        } else {
+            match (&existing.power_local_gpiochip, existing.power_local_line) {
+                (Some(chip), Some(line)) => Some((chip.clone(), line)),
+                _ => None,
+            }
+        };
+    let reset_local = if payload.clear_reset_local || reset_driver_type.is_none() {
+        if payload.reset_local_gpiochip.is_some() || payload.reset_local_line.is_some() {
+            return Err(ApiError::unprocessable(
+                "reset local gpiochip/line require reset_driver_type",
+            ));
+        }
+        None
+    } else if reset_driver_type.as_deref() != Some(DriverKind::LocalGpio.as_str()) {
+        None
+    } else if payload.reset_local_gpiochip.is_some() || payload.reset_local_line.is_some() {
+        resolve_local_gpio(
+            DriverKind::LocalGpio.as_str(),
+            payload.reset_local_gpiochip.clone(),
+            payload.reset_local_line,
+            "复位",
+        )?
+    } else {
+        match (&existing.reset_local_gpiochip, existing.reset_local_line) {
+            (Some(chip), Some(line)) => Some((chip.clone(), line)),
+            _ => None,
+        }
+    };
+    if let (Some((power_chip, power_line)), Some((reset_chip, reset_line))) =
+        (&power_local, &reset_local)
+    {
+        if power_chip == reset_chip && power_line == reset_line {
+            return Err(ApiError::unprocessable(
+                "电源与复位不能使用同一个服务端 GPIO",
+            ));
+        }
+    }
+    if let Some((chip, line)) = &power_local {
+        ensure_local_pin_free(&state, Some(&id), chip, *line, "电源引脚").await?;
+    }
+    if let Some((chip, line)) = &reset_local {
+        ensure_local_pin_free(&state, Some(&id), chip, *line, "复位引脚").await?;
     }
     let pulse_ms = payload.pulse_ms.unwrap_or(existing.pulse_ms);
     let active_level = payload.active_level.unwrap_or(existing.active_level);
@@ -455,6 +720,10 @@ async fn update_device(
         reset_driver_type,
         reset_node_id,
         reset_channel,
+        power_local_gpiochip: power_local.as_ref().map(|(chip, _)| chip.clone()),
+        power_local_line: power_local.as_ref().map(|(_, line)| *line),
+        reset_local_gpiochip: reset_local.as_ref().map(|(chip, _)| chip.clone()),
+        reset_local_line: reset_local.as_ref().map(|(_, line)| *line),
         pulse_ms,
         active_level,
         force_off_ms,
