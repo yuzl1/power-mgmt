@@ -114,6 +114,8 @@ install -d -m 0755 /usr/local/sbin
 install -m 0755 "$ROOT/deploy/upgrade-rv1106.sh" /usr/local/sbin/powerd-upgrade
 install -d -m 0750 -o root -g powerd /etc/powerd
 install -d -m 0700 -o powerd -g powerd /var/lib/powerd
+# The unprivileged service writes upgrade requests here for the root helper.
+install -d -m 0700 -o powerd -g powerd /var/lib/powerd/update
 install -d -m 0755 /usr/local/share/doc/powerd
 install -m 0644 "$ROOT/README.md" /usr/local/share/doc/powerd/README.md
 install -m 0644 "$ROOT/deploy/powerd.env.example" \

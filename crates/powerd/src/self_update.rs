@@ -520,7 +520,7 @@ fn installed_version(config: &UpdateConfig) -> Option<String> {
 
 fn write_status(config: &UpdateConfig, status: &HelperStatus) -> Result<()> {
     let dir = &config.request_dir;
-    fs::create_dir_all(dir)
+    ensure_request_dir(dir)
         .with_context(|| format!("could not create update directory {}", dir.display()))?;
     let payload = serde_json::to_vec_pretty(status).context("could not encode update status")?;
     let target = dir.join(STATUS_FILE);
@@ -545,6 +545,25 @@ fn write_status(config: &UpdateConfig, status: &HelperStatus) -> Result<()> {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// The helper runs as root and often starts before the service, so a directory
+/// it creates would be root-owned and the unprivileged web panel could not
+/// write requests into it. Hand a freshly created directory to the owner of
+/// the data directory it lives in (the service user).
+fn ensure_request_dir(dir: &Path) -> Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    if let Some(parent) = dir.parent() {
+        if let Ok(meta) = fs::metadata(parent) {
+            use std::os::unix::fs::MetadataExt;
+            let _ = std::os::unix::fs::chown(dir, Some(meta.uid()), Some(meta.gid()));
+        }
+    }
+    Ok(())
 }
 
 /// Atomically claim and validate a pending request. Anything that is not a
@@ -856,6 +875,28 @@ mod tests {
     use axum::routing::get;
     use axum::Router;
     use tempfile::tempdir;
+
+    #[test]
+    fn request_dir_created_by_the_helper_matches_the_data_dir_owner() {
+        let directory = tempdir().expect("temp dir");
+        let data_dir = directory.path().join("data");
+        fs::create_dir(&data_dir).expect("data dir");
+        let request_dir = data_dir.join("update");
+
+        ensure_request_dir(&request_dir).expect("create request dir");
+        assert!(request_dir.is_dir());
+        // Callers use this directory for requests, so it is idempotent.
+        ensure_request_dir(&request_dir).expect("existing request dir");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let data = fs::metadata(&data_dir).expect("data metadata");
+            let created = fs::metadata(&request_dir).expect("request metadata");
+            assert_eq!(created.uid(), data.uid());
+            assert_eq!(created.gid(), data.gid());
+        }
+    }
 
     #[test]
     fn version_normalization_and_comparison_are_strict() {
