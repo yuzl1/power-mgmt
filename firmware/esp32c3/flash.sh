@@ -14,7 +14,8 @@ Usage: ./flash.sh <full|app> <serial-port> [baud-rate]
 
   full   Flash the merged image at 0x0. Required for first installation.
          This overwrites NVS and clears Wi-Fi/node configuration.
-  app    Flash only powernode.bin at 0x10000. Preserves NVS configuration.
+  app    Flash only powernode.bin to the OTA slot the device boots from
+         (app0 at 0x10000 or app1 at 0x150000). Preserves NVS configuration.
 
 Environment:
   DIST         Firmware artifact directory (default: ./dist)
@@ -106,9 +107,44 @@ else:
     write-flash --flash-mode dio --flash-freq 80m --flash-size 4MB \
     0x0 "$DIST_DIR/$MERGED_FILENAME"
 else
-  echo "Flashing application $DIST_DIR/powernode.bin at 0x10000 (NVS preserved)"
+  # The bootloader runs whichever OTA slot otadata selects. Writing app0 while
+  # otadata points at app1 silently leaves the old firmware running, so read
+  # the selector first and flash the slot the device will actually boot.
+  OTADATA_FILE="$(mktemp)"
+  APP_SLOT="app0"
+  APP_OFFSET=0x10000
+  if "${ESPTOOL[@]}" --chip esp32c3 --port "$PORT" --baud "$BAUD" \
+    read-flash 0xE000 0x2000 "$OTADATA_FILE" >/dev/null 2>&1; then
+    SLOT_INFO="$("$PYTHON" - "$OTADATA_FILE" <<'PY'
+import sys
+
+data = open(sys.argv[1], "rb").read()
+best = None
+for index in range(2):
+    entry = data[index * 0x1000:(index + 1) * 0x1000]
+    if len(entry) < 4:
+        continue
+    seq = int.from_bytes(entry[0:4], "little")
+    if seq == 0xFFFFFFFF:
+        continue
+    if best is None or seq > best:
+        best = seq
+# bootloader_utility.c: ota_seq-1 indexes app[] (ota_0, ota_1). With no valid
+# selector it boots the first application partition, which is app0 here.
+if best is None or best % 2 == 1:
+    print("app0 0x10000")
+else:
+    print("app1 0x150000")
+PY
+)"
+    read -r APP_SLOT APP_OFFSET <<<"$SLOT_INFO"
+  else
+    echo "warning: could not read otadata; assuming app0" >&2
+  fi
+  rm -f "$OTADATA_FILE"
+  echo "Flashing application $DIST_DIR/powernode.bin to $APP_SLOT at $APP_OFFSET (NVS preserved)"
   "${ESPTOOL[@]}" --chip esp32c3 --port "$PORT" --baud "$BAUD" \
     --before default-reset --after hard-reset \
     write-flash --flash-mode dio --flash-freq 80m --flash-size 4MB \
-    0x10000 "$DIST_DIR/powernode.bin"
+    "$APP_OFFSET" "$DIST_DIR/powernode.bin"
 fi

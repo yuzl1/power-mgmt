@@ -7,7 +7,7 @@
 
 namespace powernode {
 
-constexpr const char* kFirmwareVersion = "2.1.0";
+constexpr const char* kFirmwareVersion = "2.1.1";
 constexpr uint32_t kMinPulseMs = 10;
 constexpr uint32_t kMaxShortPulseMs = 1000;
 constexpr uint32_t kMinForceOffMs = 4000;
@@ -33,7 +33,12 @@ constexpr uint32_t kClockRetryIntervalMs = 10000;
 constexpr uint32_t kAnnounceDefaultIntervalMs = 5000;
 constexpr uint32_t kOtaMinImageBytes = 1024;
 constexpr uint32_t kOtaMaxImageBytes = 1310720;
-constexpr const char* kDefaultServerUrl = "http://powerd.local";
+// Intentionally empty: a management server is addressed by an explicit origin
+// (usually an IPv4 literal). Defaulting to an mDNS name such as
+// "http://powerd.local" only works on networks whose DNS/mDNS path resolves
+// .local names from the ESP32-C3, and silently breaks heartbeats when it does
+// not.
+constexpr const char* kDefaultServerUrl = "";
 
 // Local management credentials, configurable at compile time via build_flags:
 //   -DPOWER_NODE_ADMIN_PASSWORD='"..."'

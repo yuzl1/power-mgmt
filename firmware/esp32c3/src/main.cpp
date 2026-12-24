@@ -22,7 +22,7 @@ namespace {
 
 using namespace powernode;
 
-constexpr uint32_t kWifiRetryIntervalMs = 5000;
+constexpr uint32_t kWifiRetryIntervalMs = 10000;
 constexpr uint8_t kLedOffLevel = HIGH;
 constexpr uint8_t kLedOnLevel = LOW;
 
@@ -66,6 +66,10 @@ uint32_t g_heartbeatIntervalMs = kAnnounceDefaultIntervalMs;
 String g_restartReason;
 String g_cliLine;
 bool g_cliOverflow = false;
+String g_serverResolvedHost;
+IPAddress g_serverResolvedIp;
+String g_serverPersistedHost;
+String g_serverPersistedIp;
 
 void feedWatchdog() {
   esp_task_wdt_reset();
@@ -200,6 +204,106 @@ bool setWallClockMs(int64_t timestampMs) {
   return settimeofday(&tv, nullptr) == 0;
 }
 
+bool parseServerOrigin(const String& url,
+                       String& scheme,
+                       String& host,
+                       String& suffix) {
+  const int schemeEnd = url.indexOf("://");
+  if (schemeEnd <= 0) {
+    return false;
+  }
+  scheme = url.substring(0, schemeEnd);
+  const int hostStart = schemeEnd + 3;
+  int hostEnd = url.indexOf('/', hostStart);
+  if (hostEnd < 0) {
+    hostEnd = url.length();
+  }
+  const String authority = url.substring(hostStart, hostEnd);
+  const int portStart = authority.indexOf(':');
+  host = portStart < 0 ? authority : authority.substring(0, portStart);
+  suffix = portStart < 0 ? String() : authority.substring(portStart);
+  return !host.isEmpty();
+}
+
+// Resolves a ".local" server name through the mDNS component instead of the
+// lwIP DNS client. Some networks never hand .local queries to multicast DNS,
+// which leaves lwIP waiting until it fails; a direct mDNS query also works when
+// the router's unicast DNS answers NXDOMAIN for the name.
+IPAddress resolveLocalServerHost(const String& host) {
+  if (!g_mdnsStarted || !host.endsWith(".local")) {
+    return IPAddress();
+  }
+  const String label = host.substring(0, host.length() - 6);
+  if (label.isEmpty()) {
+    return IPAddress();
+  }
+  return MDNS.queryHost(label, 2000);
+}
+
+void forgetResolvedServerAddress() {
+  g_serverResolvedHost = "";
+  g_serverResolvedIp = IPAddress();
+}
+
+// Builds the request URL for a management-server path. IPv4 literals are used
+// as-is; a host name is resolved through mDNS, then through the address the
+// server last used successfully (survives reboots), and only then left to the
+// platform DNS client.
+String serverRequestUrl(const String& path) {
+  String scheme;
+  String host;
+  String suffix;
+  if (!parseServerOrigin(g_config.serverUrl, scheme, host, suffix)) {
+    return g_config.serverUrl + path;
+  }
+  IPAddress address;
+  if (address.fromString(host)) {
+    return scheme + "://" + address.toString() + suffix + path;
+  }
+  if (host != g_serverResolvedHost ||
+      static_cast<uint32_t>(g_serverResolvedIp) == 0) {
+    IPAddress resolved = resolveLocalServerHost(host);
+    if (static_cast<uint32_t>(resolved) == 0) {
+      String storedHost;
+      String storedAddress;
+      if (loadLastServerAddress(storedHost, storedAddress) &&
+          storedHost == host) {
+        resolved.fromString(storedAddress);
+      }
+    }
+    if (static_cast<uint32_t>(resolved) != 0) {
+      g_serverResolvedHost = host;
+      g_serverResolvedIp = resolved;
+    } else {
+      forgetResolvedServerAddress();
+    }
+  }
+  if (static_cast<uint32_t>(g_serverResolvedIp) != 0) {
+    return scheme + "://" + g_serverResolvedIp.toString() + suffix + path;
+  }
+  return g_config.serverUrl + path;
+}
+
+// Persists the address only after the server has actually answered, so a stale
+// name mapping is never remembered.
+void rememberServerAddress() {
+  if (g_serverResolvedHost.isEmpty() ||
+      static_cast<uint32_t>(g_serverResolvedIp) == 0) {
+    return;
+  }
+  if (g_serverResolvedHost == g_serverPersistedHost &&
+      g_serverResolvedIp.toString() == g_serverPersistedIp) {
+    return;
+  }
+  if (saveLastServerAddress(g_serverResolvedHost,
+                            g_serverResolvedIp.toString())) {
+    g_serverPersistedHost = g_serverResolvedHost;
+    g_serverPersistedIp = g_serverResolvedIp.toString();
+    logLine(String("[net] server ") + g_serverPersistedHost + " -> " +
+            g_serverPersistedIp);
+  }
+}
+
 bool fetchServerTime(int64_t& timestampMs) {
   if (g_config.serverUrl.isEmpty() ||
       WiFi.status() != WL_CONNECTED) {
@@ -209,7 +313,7 @@ bool fetchServerTime(int64_t& timestampMs) {
   HTTPClient http;
   http.setConnectTimeout(3000);
   http.setTimeout(5000);
-  const String url = g_config.serverUrl + "/api/v1/time";
+  const String url = serverRequestUrl("/api/v1/time");
   if (!http.begin(client, url)) {
     return false;
   }
@@ -219,6 +323,9 @@ bool fetchServerTime(int64_t& timestampMs) {
     body = http.getString();
   }
   http.end();
+  if (status > 0) {
+    rememberServerAddress();
+  }
   if (status != HTTP_CODE_OK || body.length() > 1024) {
     return false;
   }
@@ -406,7 +513,7 @@ bool signedNodeHttpRequest(const String& method,
   HTTPClient http;
   http.setConnectTimeout(4000);
   http.setTimeout(7000);
-  const String url = g_config.serverUrl + path;
+  const String url = serverRequestUrl(path);
   if (!http.begin(client, url)) {
     return false;
   }
@@ -435,6 +542,9 @@ bool signedNodeHttpRequest(const String& method,
     }
   }
   http.end();
+  if (responseCode > 0) {
+    rememberServerAddress();
+  }
   return responseCode > 0;
 }
 
@@ -629,6 +739,27 @@ void promoteCandidateIfNeeded() {
   logLine("[wifi] candidate Wi-Fi connected and promoted to active config");
 }
 
+const char* wifiStatusLabel(wl_status_t status) {
+  switch (status) {
+    case WL_IDLE_STATUS:
+      return "idle";
+    case WL_NO_SSID_AVAIL:
+      return "no_ssid";
+    case WL_SCAN_COMPLETED:
+      return "scan_done";
+    case WL_CONNECTED:
+      return "connected";
+    case WL_CONNECT_FAILED:
+      return "connect_failed";
+    case WL_CONNECTION_LOST:
+      return "connection_lost";
+    case WL_DISCONNECTED:
+      return "disconnected";
+    default:
+      return "unknown";
+  }
+}
+
 void serviceStation(uint32_t nowMs) {
   if (WiFi.status() == WL_CONNECTED) {
     if (!g_wifiWasConnected) {
@@ -669,9 +800,16 @@ void serviceStation(uint32_t nowMs) {
   }
   if (nowMs - g_lastWifiAttemptMs >= kWifiRetryIntervalMs) {
     g_lastWifiAttemptMs = nowMs;
-    WiFi.disconnect(false, false);
-    WiFi.begin(g_config.wifiSsid.c_str(), g_config.wifiPassword.c_str());
-    logLine("[wifi] retrying configured access point");
+    const wl_status_t status = WiFi.status();
+    // Never deauthenticate an attempt that is still in progress: a forced
+    // disconnect() aborts the 4-way handshake and surfaces as
+    // WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT. esp_wifi_connect() while a connect is
+    // already running is a no-op, so just nudge the driver.
+    if (status != WL_CONNECTED) {
+      WiFi.begin(g_config.wifiSsid.c_str(), g_config.wifiPassword.c_str());
+      logLine(String("[wifi] retrying configured access point (status=") +
+              wifiStatusLabel(status) + ")");
+    }
   }
 }
 
@@ -679,8 +817,10 @@ void printCliHelp() {
   logLine("Commands:");
   logLine("  help           show this help");
   logLine("  status         show node/network/relay status without secrets");
+  logLine("  scan           list nearby 2.4GHz access points (drops the station link briefly)");
   logLine("  portal         open temporary provisioning AP (keeps config)");
   logLine("  reconnect      reconnect current Wi-Fi or leave temporary AP");
+  logLine("  server [url]   show or change the management server origin");
   logLine("  wifi-reset     clear only Wi-Fi, keep enrolled node identity");
   logLine("  factory-reset  release relays, clear NVS and restart");
 }
@@ -703,6 +843,18 @@ void printCliStatus() {
   logLine(String("server_url=") +
           (g_config.serverUrl.isEmpty() ? "<unset>" : g_config.serverUrl) +
           " candidate_trial=" + (g_trialCandidate ? "yes" : "no"));
+  if (!g_serverResolvedHost.isEmpty() &&
+      static_cast<uint32_t>(g_serverResolvedIp) != 0) {
+    logLine(String("server_resolved=") + g_serverResolvedHost + "->" +
+            g_serverResolvedIp.toString());
+  }
+  // Length only, never the key itself: an empty or truncated passphrase shows up
+  // here, which is the difference between a wrong password and an AP that
+  // refuses the station.
+  logLine(String("wifi_key_len=") +
+          (g_config.wifiPassword.isEmpty()
+               ? String("unset")
+               : String(g_config.wifiPassword.length())));
   for (const ChannelSnapshot& channel : g_relays.snapshot()) {
     logLine(String("channel=") + channel.channel +
             " gpio=" + channel.gpio +
@@ -715,6 +867,52 @@ void printCliStatus() {
   logLine(String("ota_state=") + ota.state);
 }
 
+const char* authModeLabel(wifi_auth_mode_t mode) {
+  switch (mode) {
+    case WIFI_AUTH_OPEN:
+      return "open";
+    case WIFI_AUTH_WEP:
+      return "wep";
+    case WIFI_AUTH_WPA_PSK:
+      return "wpa";
+    case WIFI_AUTH_WPA2_PSK:
+      return "wpa2";
+    case WIFI_AUTH_WPA_WPA2_PSK:
+      return "wpa/wpa2";
+    case WIFI_AUTH_WPA3_PSK:
+      return "wpa3";
+    case WIFI_AUTH_WPA2_WPA3_PSK:
+      return "wpa2/wpa3";
+    default:
+      return "other";
+  }
+}
+
+// Diagnostic helper: association failures are otherwise only visible as
+// WIFI_REASON_* codes, which cannot tell a missing AP from a bad password or a
+// WPA3-only network. Scanning shows what the radio actually hears.
+void printWifiScan() {
+  logLine("[wifi] scanning; the station link is dropped for the duration of the scan");
+  WiFi.disconnect(false, false);
+  delay(50);
+  const int found = WiFi.scanNetworks(false, true);
+  if (found <= 0) {
+    logLine("[wifi] scan found no access points");
+  } else {
+    for (int index = 0; index < found; ++index) {
+      const bool configured =
+          g_config.hasWifi() && WiFi.SSID(index) == g_config.wifiSsid;
+      logLine(String("[wifi] ") + (configured ? "* " : "  ") + WiFi.SSID(index) +
+              " rssi=" + String(WiFi.RSSI(index)) +
+              " ch=" + String(WiFi.channel(index)) +
+              " auth=" + authModeLabel(WiFi.encryptionType(index)));
+    }
+    logLine("[wifi] * marks the configured access point");
+    WiFi.scanDelete();
+  }
+  g_lastWifiAttemptMs = millis();
+}
+
 void executeCliCommand(String line) {
   line.trim();
   if (line.isEmpty()) {
@@ -724,6 +922,8 @@ void executeCliCommand(String line) {
     printCliHelp();
   } else if (line == "status") {
     printCliStatus();
+  } else if (line == "scan") {
+    printWifiScan();
   } else if (line == "portal") {
     if (g_portal.active()) {
       g_portalDeadlineMs =
@@ -740,6 +940,29 @@ void executeCliCommand(String line) {
       logLine("[cli] Wi-Fi reconnect started");
     } else {
       logLine("[cli] no Wi-Fi configured");
+    }
+  } else if (line == "server" || line.startsWith("server ")) {
+    String argument = line.substring(6);
+    argument.trim();
+    if (argument.isEmpty()) {
+      logLine(String("[cli] server_url=") +
+              (g_config.serverUrl.isEmpty() ? "<unset>" : g_config.serverUrl));
+    } else {
+      const String url = normalizeServerUrl(argument);
+      String error;
+      if (!validateServerUrl(url, error)) {
+        logLine(String("[cli] invalid server URL: ") + error);
+      } else {
+        g_config.serverUrl = url;
+        if (!saveNodeConfig(g_config, error)) {
+          logLine(String("[cli] unable to save server URL: ") + error);
+        } else {
+          forgetResolvedServerAddress();
+          g_nextClockSyncMs = 0;
+          g_nextAnnounceMs = 0;
+          logLine(String("[cli] server_url saved: ") + url);
+        }
+      }
     }
   } else if (line == "wifi-reset") {
     if (!g_config.isEnrolled()) {

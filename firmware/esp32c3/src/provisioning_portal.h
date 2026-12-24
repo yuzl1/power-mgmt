@@ -34,6 +34,7 @@ class ProvisioningPortal {
   void handleManageStatus();
   void handleWifiScan();
   void handleManageConfig();
+  void handleManageServer();
   void handleWifiReset();
   void handleExitPortal();
   void handleNotFound();

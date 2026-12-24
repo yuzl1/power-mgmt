@@ -15,6 +15,7 @@ constexpr const char* kSlotAKey = "cfg_a";
 constexpr const char* kSlotBKey = "cfg_b";
 constexpr const char* kActiveKey = "cfg_active";
 constexpr const char* kCandidateKey = "cand_wifi";
+constexpr const char* kLastServerKey = "srv_last";
 constexpr uint32_t kBlobMagic = 0x504E4232u;
 constexpr uint16_t kBlobFormatVersion = 2;
 constexpr size_t kBlobHeaderSize = 12;
@@ -496,6 +497,39 @@ void clearCandidateWifi() {
     preferences.remove(kCandidateKey);
     preferences.end();
   }
+}
+
+bool loadLastServerAddress(String& host, String& address) {
+  host = "";
+  address = "";
+  Preferences preferences;
+  if (!preferences.begin(kNamespace, true)) {
+    return false;
+  }
+  const String stored = preferences.getString(kLastServerKey, "");
+  preferences.end();
+  const int separator = stored.indexOf('=');
+  if (separator <= 0 || separator + 1 >= static_cast<int>(stored.length())) {
+    return false;
+  }
+  host = stored.substring(0, separator);
+  address = stored.substring(separator + 1);
+  return host.length() <= 200 && address.length() <= 64;
+}
+
+bool saveLastServerAddress(const String& host, const String& address) {
+  if (host.isEmpty() || address.isEmpty() || host.length() > 200 ||
+      address.length() > 64) {
+    return false;
+  }
+  Preferences preferences;
+  if (!preferences.begin(kNamespace, false)) {
+    return false;
+  }
+  const size_t written =
+      preferences.putString(kLastServerKey, host + "=" + address);
+  preferences.end();
+  return written > 0;
 }
 
 }  // namespace powernode

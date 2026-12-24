@@ -146,6 +146,8 @@ bool ProvisioningPortal::attach(WebServer& server,
   server_->on(
       "/manage/config", HTTP_POST, [this]() { handleManageConfig(); });
   server_->on(
+      "/manage/server", HTTP_POST, [this]() { handleManageServer(); });
+  server_->on(
       "/manage/wifi-reset", HTTP_POST, [this]() { handleWifiReset(); });
   server_->on(
       "/manage/portal/exit", HTTP_POST, [this]() { handleExitPortal(); });
@@ -588,6 +590,38 @@ void ProvisioningPortal::handleManageConfig() {
           "设备将在约 2 秒后重启并连接 Wi-Fi，然后自动同步时间、使用 Enrollment Token 注册到服务端。成功后节点会保存独立 Node Token 与 Force Token，并清除 NVS 中的 Enrollment Token。"));
 }
 
+void ProvisioningPortal::handleManageServer() {
+  if (!authorized()) {
+    sendHtml(401, renderLogin("管理会话已过期，请重新登录", 401));
+    return;
+  }
+  if (existing_ == nullptr) {
+    return;
+  }
+  const String url = normalizeServerUrl(server_->arg("server_url"));
+  String error;
+  if (!validateServerUrl(url, error)) {
+    sendHtml(422, renderManage(error, 422));
+    return;
+  }
+  if (url == existing_->serverUrl) {
+    sendRedirect("/manage");
+    return;
+  }
+  const String previous = existing_->serverUrl;
+  existing_->serverUrl = url;
+  if (!saveNodeConfig(*existing_, error)) {
+    existing_->serverUrl = previous;
+    sendHtml(500, renderManage(error, 500));
+    return;
+  }
+  scheduleRestart(1200);
+  sendHtml(200,
+           renderResult("中心服务地址已更新",
+                        "设备将在约 1 秒后重启并改用 " + url +
+                            " 上报心跳。节点身份和 Token 保持不变。"));
+}
+
 void ProvisioningPortal::handleWifiReset() {
   if (!authorized()) {
     sendHtml(401, renderLogin("管理会话已过期，请重新登录", 401));
@@ -731,7 +765,7 @@ String ProvisioningPortal::renderManage(const String& error, int status) {
   page += enrolled ? "已注册" : "等待首次自动注册";
   page += F("</div></div><div class=\"metric\"><div class=\"label\">服务端</div><div class=\"value\">");
   page += existing_->serverUrl.isEmpty()
-              ? htmlEscape(kDefaultServerUrl)
+              ? F("未设置")
               : htmlEscape(existing_->serverUrl);
   page += F("</div></div></div>");
   if (enrolled) {
@@ -759,6 +793,9 @@ String ProvisioningPortal::renderManage(const String& error, int status) {
     page += htmlEscape(existing_->wifiSsid);
     page += F("\"></label><label>Wi-Fi 密码（开放网络可留空，保存后不回显）<input name=\"wifi_password\" type=\"password\" maxlength=\"64\" autocomplete=\"new-password\"></label>");
     page += F("</div><div class=\"actions\"><button type=\"submit\">保存候选 Wi-Fi 并重启</button></div></form>");
+    page += F("<form method=\"post\" action=\"/manage/server\"><div class=\"grid\"><label class=\"full\">中心服务地址（保存后重启生效；建议直接填管理端 IP，例如 http://192.168.1.10）<input name=\"server_url\" required maxlength=\"200\" placeholder=\"http://192.168.1.10\" value=\"");
+    page += htmlEscape(existing_->serverUrl);
+    page += F("\"></label></div><div class=\"actions\"><button type=\"submit\">保存服务地址并重启</button></div></form><p class=\"muted\">填写 <code>.local</code> 名称依赖当前网络的 mDNS 转发；部分路由器不会转发，节点会解析失败并离线。填管理端 IP 更稳妥。</p>");
     page += F("<form method=\"post\" action=\"/manage/wifi-reset\" onsubmit=\"return confirm('清除 Wi-Fi 并进入配网 AP？节点身份与 Token 会保留。')\"><div class=\"actions\"><button class=\"secondary\" type=\"submit\">清除 Wi-Fi（保留节点身份）</button></div></form>");
     page += F("<p class=\"muted\">通道配置（只读）：</p><textarea readonly spellcheck=\"false\">");
     page += htmlEscape(channelsToJson(existing_->channels, true));
@@ -769,9 +806,7 @@ String ProvisioningPortal::renderManage(const String& error, int status) {
     page += F("<label class=\"full\">Wi-Fi SSID（仅支持 2.4GHz）<input name=\"wifi_ssid\" required maxlength=\"32\" autocomplete=\"off\" value=\"");
     page += htmlEscape(lastSsid_);
     page += F("\"></label><label class=\"full\">Wi-Fi 密码（开放网络可留空；WPA 至少 8 位，不落日志、不回显）<input name=\"wifi_password\" type=\"password\" maxlength=\"64\" autocomplete=\"new-password\"></label>");
-    page += F("<label class=\"full\">中心服务地址（仅 HTTP origin，不带路径）<input name=\"server_url\" required maxlength=\"200\" placeholder=\"");
-    page += htmlEscape(kDefaultServerUrl);
-    page += F("\" value=\"");
+    page += F("<label class=\"full\">中心服务地址（仅 HTTP origin，不带路径；建议直接填管理端 IP）<input name=\"server_url\" required maxlength=\"200\" placeholder=\"http://192.168.1.10\" value=\"");
     page += htmlEscape(lastServerUrl_.isEmpty()
                            ? String(kDefaultServerUrl)
                            : lastServerUrl_);
@@ -791,7 +826,7 @@ String ProvisioningPortal::renderManage(const String& error, int status) {
   if (portalActive_ && hasWifi) {
     page += F("<div class=\"card\"><h2>恢复原网络</h2><p class=\"muted\">本次配网 AP 是临时开启，不会清除原配置。可以等待超时自动退出，或立即恢复原 Wi-Fi。</p><form method=\"post\" action=\"/manage/portal/exit\"><button class=\"secondary\" type=\"submit\">退出配网 AP 并恢复 Wi-Fi</button></form></div>");
   }
-  page += F("<div class=\"card\"><h2>恢复与会话</h2><p class=\"muted\">GPIO9 短按 50ms～2s：临时开启配网 AP，不清除配置；长按 5s：释放全部继电器、清除 NVS 并重启。串口 CLI（115200）支持 <code>help</code>、<code>status</code>、<code>portal</code>、<code>reconnect</code>、<code>wifi-reset</code>、<code>factory-reset</code>，且不会输出任何密码或 Token。</p><form method=\"post\" action=\"/manage/logout\"><button class=\"secondary\" type=\"submit\">退出管理员会话</button></form></div>");
+  page += F("<div class=\"card\"><h2>恢复与会话</h2><p class=\"muted\">GPIO9 短按 50ms～2s：临时开启配网 AP，不清除配置；长按 5s：释放全部继电器、清除 NVS 并重启。串口 CLI（115200）支持 <code>help</code>、<code>status</code>、<code>server [url]</code>、<code>portal</code>、<code>reconnect</code>、<code>wifi-reset</code>、<code>factory-reset</code>，且不会输出任何密码或 Token。</p><form method=\"post\" action=\"/manage/logout\"><button class=\"secondary\" type=\"submit\">退出管理员会话</button></form></div>");
   page += F(R"HTML(<script>
 (function () {
   var button = document.getElementById('wifi-scan-btn');
